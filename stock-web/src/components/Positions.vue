@@ -347,10 +347,10 @@ function buildActualSubRowCells(row) {
     { align: 'right' },
     {
       align: 'right',
-      // 盈亏额列只有 ~112px，单行「已落袋 4347.51 | 当前获利 +308.49」放不下会被截断，
-      // 这里按 | 折成两行（仍是同一列、同一口径），保证两个数字都完整可见
+      // 盈亏额列只有 ~112px，单行「已落袋 x | 当前获利 y」放不下会被截断，
+      // 固定拆成两行（同一列、同一口径），两个数字都完整可见
       lines: [
-        [{ text: `已落袋 ${landed.toFixed(2)} |` }],
+        [{ text: `已落袋 ${landed.toFixed(2)}` }],
         [{ text: '当前获利 ' }, { text: formatSigned(actualProfit, 2), className: tone }],
       ],
     },
@@ -1343,7 +1343,11 @@ watch(appRefreshSignal, () => {
           <span class="name-cell" @click="openAnalysisReport(scope.row.code)" title="点击查看财报透视">
             {{ scope.row.name }}<span class="name-report-icon">📊</span>
           </span>
-          <span v-if="fundSummary[scope.row.code]?.lhb" class="lhb-badge" title="近期登龙虎榜">🔥</span>
+          <span
+            v-if="fundSummary[scope.row.code]?.lhb"
+            class="lhb-badge"
+            :title="`近期龙虎榜 (${fundSummary[scope.row.code]?.lhbDate || '—'})`"
+          >🔥</span>
         </template>
       </el-table-column>
       <el-table-column prop="sector" label="板块" min-width="74" align="center" show-overflow-tooltip :formatter="sectorCellText" />

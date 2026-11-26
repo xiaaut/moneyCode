@@ -131,9 +131,57 @@ function toPath(points) {
   return points.map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
 }
 
+// ---------- 浮窗定位（图表 1 与 K 线共用） ----------
+// 默认贴光标右侧；右侧剩余空间放不下就翻到左侧，最后在容器内做 8px 边界钳制，
+// 保证首日/最新一日（最左/最右两个极限位置）的浮窗都不会被抽屉裁切。
+const TOOLTIP_GAP = 14;
+const TOOLTIP_MARGIN = 8;
+
+function placeTooltip(anchorX, anchorY, tipW, tipH, boxW, boxH) {
+  const maxLeft = Math.max(boxW - TOOLTIP_MARGIN - tipW, TOOLTIP_MARGIN);
+  let left = anchorX + TOOLTIP_GAP;
+  if (left + tipW > boxW - TOOLTIP_MARGIN) {
+    const flipped = anchorX - TOOLTIP_GAP - tipW;
+    left = flipped >= TOOLTIP_MARGIN ? flipped : maxLeft;
+  }
+  left = Math.min(Math.max(left, TOOLTIP_MARGIN), maxLeft);
+
+  const maxTop = Math.max(boxH - TOOLTIP_MARGIN - tipH, TOOLTIP_MARGIN);
+  const top = Math.min(Math.max(anchorY - tipH / 2, TOOLTIP_MARGIN), maxTop);
+  return { left, top };
+}
+
 // ---------- 图表 1 悬停提示 ----------
 const hoverIndex = ref(null);
 const hoverPos = ref({ x: 0, y: 0 });
+const chartWrapRef = ref(null);
+const chartTipRef = ref(null);
+const chartTipPos = ref({ left: 0, top: 0 });
+// 首帧兜底尺寸：内容渲染前先按估算值定位，渲染后 rAF 再按真实尺寸校正
+const chartTipSize = { w: 170, h: 88 };
+let chartTipRaf = 0;
+
+function placeChartTip() {
+  const wrap = chartWrapRef.value;
+  if (!wrap) return;
+  const box = wrap.getBoundingClientRect();
+  chartTipPos.value = placeTooltip(
+    hoverPos.value.x, hoverPos.value.y,
+    chartTipSize.w, chartTipSize.h, box.width, box.height,
+  );
+}
+
+function scheduleChartTipSync() {
+  if (chartTipRaf) return;
+  chartTipRaf = requestAnimationFrame(() => {
+    chartTipRaf = 0;
+    const tip = chartTipRef.value;
+    if (!tip) return;
+    chartTipSize.w = tip.offsetWidth;
+    chartTipSize.h = tip.offsetHeight;
+    placeChartTip();
+  });
+}
 
 const chartHover = computed(() => {
   if (hoverIndex.value == null || !chart1.value) return null;
@@ -162,6 +210,9 @@ function onChartMove(event) {
   const clamped = Math.max(0, Math.min(chart1.value.data.length - 1, idx));
   hoverIndex.value = clamped;
   hoverPos.value = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+  // 先用估算尺寸立即定位（避免首帧闪到左上角），再按真实尺寸校正
+  placeChartTip();
+  scheduleChartTipSync();
 }
 
 function onChartLeave() {
@@ -225,6 +276,33 @@ const klineLoading = ref(false);
 const klineMeta = ref({ position_info: null, rebalance_plans: [], financial_summary: null });
 const klineHover = ref(null);
 const klineHoverPos = ref({ x: 0, y: 0 });
+const klineWrapRef = ref(null);
+const klineTipRef = ref(null);
+const klineTipPos = ref({ left: 0, top: 0 });
+const klineTipSize = { w: 180, h: 112 };
+let klineTipRaf = 0;
+
+function placeKlineTip() {
+  const wrap = klineWrapRef.value;
+  if (!wrap) return;
+  const box = wrap.getBoundingClientRect();
+  klineTipPos.value = placeTooltip(
+    klineHoverPos.value.x, klineHoverPos.value.y,
+    klineTipSize.w, klineTipSize.h, box.width, box.height,
+  );
+}
+
+function scheduleKlineTipSync() {
+  if (klineTipRaf) return;
+  klineTipRaf = requestAnimationFrame(() => {
+    klineTipRaf = 0;
+    const tip = klineTipRef.value;
+    if (!tip) return;
+    klineTipSize.w = tip.offsetWidth;
+    klineTipSize.h = tip.offsetHeight;
+    placeKlineTip();
+  });
+}
 
 const PERIODS = [
   { key: '3m', label: '近3月' },
@@ -327,6 +405,8 @@ function onKlineMove(event) {
   const clamped = Math.max(0, Math.min(klineChart.value.data.length - 1, idx));
   klineHover.value = clamped;
   klineHoverPos.value = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+  placeKlineTip();
+  scheduleKlineTipSync();
 }
 function onKlineLeave() { klineHover.value = null; }
 
@@ -398,7 +478,7 @@ const posCostLabel = computed(() => {
           </div>
         </div>
 
-        <div v-loading="klineLoading" class="kline-chart-wrap" @mousemove="onKlineMove" @mouseleave="onKlineLeave">
+        <div v-loading="klineLoading" ref="klineWrapRef" class="kline-chart-wrap" @mousemove="onKlineMove" @mouseleave="onKlineLeave">
           <svg v-if="klineChart" :viewBox="`0 0 ${K_W} ${K_H}`" class="kline-svg" preserveAspectRatio="xMidYMid meet">
             <defs>
               <linearGradient id="kline-area" x1="0" y1="0" x2="0" y2="1">
@@ -428,7 +508,7 @@ const posCostLabel = computed(() => {
             <line v-if="hoverX != null" :x1="hoverX" :y1="K_TOPL" :x2="hoverX" :y2="K_H - K_TOPR" stroke="#94a3b8" stroke-width="1" stroke-dasharray="3,3" />
             <circle v-if="hoverCloseY != null" :cx="hoverX" :cy="hoverCloseY" r="3.5" fill="#1d4ed8" stroke="#fff" stroke-width="1.5" />
           </svg>
-          <div v-if="klineHoverInfo" class="kline-tooltip" :style="{ left: (klineHoverPos.x + 14) + 'px', top: (klineHoverPos.y - 10) + 'px' }">
+          <div v-if="klineHoverInfo" ref="klineTipRef" class="kline-tooltip" :style="{ left: klineTipPos.left + 'px', top: klineTipPos.top + 'px' }">
             <div class="kt-date">{{ klineHoverInfo.d.trade_date }}</div>
             <div class="kt-row">开 {{ (Number(klineHoverInfo.d.open) || 0).toFixed(2) }} 高 {{ (Number(klineHoverInfo.d.high) || 0).toFixed(2) }}</div>
             <div class="kt-row">低 {{ (Number(klineHoverInfo.d.low) || 0).toFixed(2) }} 收 {{ (Number(klineHoverInfo.d.close) || 0).toFixed(2) }}</div>
@@ -475,7 +555,7 @@ const posCostLabel = computed(() => {
       <!-- 图表 1 -->
       <div class="ff-chart-card">
         <h4>股价涨跌 vs 主力吸筹/出货（近 30 日）</h4>
-        <div class="chart1-wrap" @mousemove="onChartMove" @mouseleave="onChartLeave">
+        <div ref="chartWrapRef" class="chart1-wrap" @mousemove="onChartMove" @mouseleave="onChartLeave">
           <svg v-if="chart1" :viewBox="`0 0 ${CHART1_W} ${CHART1_H}`" class="ff-svg" preserveAspectRatio="xMidYMid meet">
             <!-- 零轴 -->
             <line :x1="PAD.l" :y1="PAD.t + (CHART1_H - PAD.t - PAD.b) / 2" :x2="CHART1_W - PAD.r" :y2="PAD.t + (CHART1_H - PAD.t - PAD.b) / 2" stroke="#d6dfe8" stroke-width="1" />
@@ -498,7 +578,7 @@ const posCostLabel = computed(() => {
             <circle v-if="hoverGuideX != null" :cx="hoverGuideX" :cy="chart1.pricePts[hoverIndex].y" r="3" fill="#3b82f6" />
             <circle v-if="hoverGuideX != null" :cx="hoverGuideX" :cy="chart1.cumPts[hoverIndex].y" r="3" fill="#f59e0b" stroke="#fff" stroke-width="1" />
           </svg>
-          <div v-if="chartHover" class="chart-tooltip" :style="{ left: hoverPos.x + 'px', top: hoverPos.y + 'px' }">
+          <div v-if="chartHover" ref="chartTipRef" class="chart-tooltip" :style="{ left: chartTipPos.left + 'px', top: chartTipPos.top + 'px' }">
             <div class="tt-date">{{ chartHover.tradeDate }}</div>
             <div class="tt-row">收盘价 <b>{{ chartHover.closePrice.toFixed(2) }}</b></div>
             <div class="tt-row">主力净流入 <b :class="chartHover.mainNetInflow >= 0 ? 'up' : 'down'">{{ formatAmount(chartHover.mainNetInflow) }}</b></div>
@@ -666,9 +746,8 @@ const posCostLabel = computed(() => {
 }
 .chart-tooltip {
   position: absolute;
-  z-index: 10;
+  z-index: 30;
   pointer-events: none;
-  transform: translate(14px, -50%);
   background: rgba(17, 24, 39, 0.92);
   color: #eef3f9;
   border-radius: 8px;
@@ -871,7 +950,7 @@ const posCostLabel = computed(() => {
 .kline-chart-wrap { position: relative; }
 .kline-svg { width: 100%; height: auto; display: block; }
 .kline-tooltip {
-  position: absolute; z-index: 10; pointer-events: none;
+  position: absolute; z-index: 30; pointer-events: none;
   background: rgba(15, 23, 42, 0.94); color: #eef3f9; border-radius: 8px;
   padding: 8px 12px; font-size: 0.76rem; line-height: 1.5;
   box-shadow: 0 6px 16px rgba(0, 0, 0, 0.25); white-space: nowrap;

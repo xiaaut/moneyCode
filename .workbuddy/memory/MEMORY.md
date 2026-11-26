@@ -33,6 +33,7 @@ A 股个人投研系统（my-finance-system），Monorepo 双端：
 - 本环境 Grep 工具 / `grep` 对中文 pattern 常返回空，定位代码优先用 Read + 英文关键词。
 - playwright 需 `1.64.1`（1.65 在 macOS 报 libc++ 符号错误），验完记得卸载。
 - 东财分红 `PRETAX_BONUS_RMB`/`IT_RATIO` 是「每 10 股」单位，换算每股须 /10。
+- 东财 `push2*` 的 `/api/qt/clist/get`（排行榜）会被路径级风控 RST；`/api/qt/ulist.np/get` 正常（批量 400+ 只、自带多周期资金流）。排行榜类需求一律走 ulist 批量 + 本地排序，禁止用 `ak.stock_individual_fund_flow_rank`（内部翻 50 页必被封）。
 - `positions.updated_at` 隔离铁律：仅用户主动新增/修改持仓才刷新；后台「刷新现价/收盘更新」严禁触碰（模型已去 onupdate，整数组覆盖不刷）。
 - 同花顺三表字段严重不足（资产负债表仅 7 字段），张氏财报分析实际走东财 F10 完整字段自动降级补全。
 - Vue3 `<script setup>` 与 options API 混用会导致 this 访问不到 setup 变量，须全部移到 script setup。

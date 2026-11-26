@@ -17,16 +17,19 @@ import asyncio
 import logging
 import math
 import re
+import time
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import func, select
+import httpx
+from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import AsyncSessionLocal
 from app.models import (
     Position,
+    Stock,
     StockFundFlowDaily,
     StockLhbDaily,
     WatchlistItem,
@@ -160,12 +163,6 @@ def _fetch_individual_fund_flow(code: str, market: str) -> Any:
     import akshare as ak
 
     return ak.stock_individual_fund_flow(stock=code, market=market)
-
-
-def _fetch_fund_flow_rank(indicator: str) -> Any:
-    import akshare as ak
-
-    return ak.stock_individual_fund_flow_rank(indicator=indicator)
 
 
 def _fetch_lhb_detail(start: str, end: str) -> Any:
@@ -484,15 +481,19 @@ async def mini_summary(codes: list[str]) -> dict[str, Any]:
                 .order_by(StockFundFlowDaily.code, StockFundFlowDaily.trade_date.desc())
             )
         ).all()
-        lhb_codes = set(
-            (
-                await session.scalars(
-                    select(StockLhbDaily.code)
-                    .where(StockLhbDaily.code.in_(normalized))
-                    .distinct()
+        # 只认「近 7 个自然日内」上榜：表里历史记录永久保留（不删除），
+        # 若不加时间窗，任何上过一次榜的股票 🔥 会永久常亮。
+        lhb_rows = (
+            await session.execute(
+                select(StockLhbDaily.code, func.max(StockLhbDaily.trade_date))
+                .where(
+                    StockLhbDaily.code.in_(normalized),
+                    StockLhbDaily.trade_date >= text("CURRENT_DATE - INTERVAL '7 days'"),
                 )
-            ).all()
-        )
+                .group_by(StockLhbDaily.code)
+            )
+        ).all()
+        lhb_dates: dict[str, date] = {code: latest for code, latest in lhb_rows}
 
     by_code: dict[str, list[StockFundFlowDaily]] = {}
     for row in flow_rows:
@@ -502,42 +503,252 @@ async def mini_summary(codes: list[str]) -> dict[str, Any]:
         rows = by_code.get(code, [])[:5]
         arr = [float(r.main_net_inflow) if r.main_net_inflow is not None else 0.0 for r in rows]
         arr = arr[::-1]  # 按时间升序
+        latest_lhb = lhb_dates.get(code)
         result["items"][code] = {
             "mainNetInflow5": arr,
             "sum5": round(sum(arr), 2),
-            "lhb": code in lhb_codes,
+            "lhb": latest_lhb is not None,
+            "lhbDate": latest_lhb.isoformat() if latest_lhb else None,
         }
     return result
 
 
 # --------------------------------------------------------------------------- #
-# 全市场主力资金排行
+# 全市场主力资金排行（东财 ulist 批量 + 本地排序，单页 TOP100）
+#
+# 背景（2026-11-21 实测定论）：
+#   1) ak.stock_individual_fund_flow_rank 会按 total/100 翻页，全市场约 50 页 = 50 次请求，
+#      一次点击就足以触发东财风控；该接口现已对本机 IP 直接 RST（/api/qt/clist/get 全参数变体均被重置）。
+#   2) 但 /api/qt/ulist.np/get 正常：单次可带 400+ 只代码，0.14s 返回，且同带
+#      f62/f184/f66/f72/f78/f84（今日）与 f164/f174（5日/10日）多周期资金流字段。
+#   因此改为「按 stocks 表分批 ulist 拉全市场 → 本地排序取前 100」，请求数从 50 降到 ~12，
+#   并且不再依赖已被封的 clist。
 # --------------------------------------------------------------------------- #
-async def market_rank(indicator: str) -> list[dict[str, Any]]:
-    indicator = indicator if indicator in {"今日", "5日", "10日"} else "今日"
-    df = await asyncio.to_thread(_fetch_fund_flow_rank, indicator)
-    df = df.where(df.notna(), None)
-    prefix = indicator
-    out: list[dict[str, Any]] = []
-    for record in df.to_dict("records"):
-        code = _normalize_code(record.get("代码"))
-        if not code:
-            continue
-        out.append(
-            {
-                "code": code,
-                "name": _clean_scalar(record.get("名称")),
-                "price": _to_float(record.get("最新价")),
-                "changePct": _to_float(record.get(f"{prefix}涨跌幅")),
-                "mainNetInflow": _to_float(record.get(f"{prefix}主力净流入-净额")),
-                "mainNetRatio": _to_float(record.get(f"{prefix}主力净流入-净占比")),
-                "superNetInflow": _to_float(record.get(f"{prefix}超大单净流入-净额")),
-                "largeNetInflow": _to_float(record.get(f"{prefix}大单净流入-净额")),
-                "mediumNetInflow": _to_float(record.get(f"{prefix}中单净流入-净额")),
-                "smallNetInflow": _to_float(record.get(f"{prefix}小单净流入-净额")),
-            }
-        )
-    return out
+RANK_TTL_SECONDS = 300            # 5 分钟内存缓存（同维度重复点击不再打上游）
+RANK_TOP_N = 100                  # 榜单只展示前 100 名
+RANK_BATCH = 500                  # 单次 ulist 携带的代码数
+RANK_CONCURRENCY = 4              # 并发批次数
+RANK_UT = "b2884a393a59ad64002292a3e90d46a5"
+# 主站被限流时依次尝试备用网关（ulist 三个网关都提供）
+RANK_HOSTS = ("push2.eastmoney.com", "push2his.eastmoney.com", "push2delay.eastmoney.com")
+RANK_PATH = "/api/qt/ulist.np/get"
+RANK_FIELDS = (
+    "f12,f14,f2,f3,f62,f184,f66,f72,f78,f84,"
+    "f164,f165,f166,f168,f170,f172,f174,f175,f176,f178,f180,f182"
+)
+RANK_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://quote.eastmoney.com/",
+}
+
+# 维度 -> 涨跌幅字段 / 各口径净流入字段（东财 f 码）
+_RANK_SPEC: dict[str, dict[str, str]] = {
+    "今日": {
+        "pct": "f3",
+        "main": "f62", "main_ratio": "f184",
+        "super": "f66", "large": "f72", "medium": "f78", "small": "f84",
+    },
+    "5日": {
+        "pct": "f3",
+        "main": "f164", "main_ratio": "f165",
+        "super": "f166", "large": "f168", "medium": "f170", "small": "f172",
+    },
+    "10日": {
+        "pct": "f3",
+        "main": "f174", "main_ratio": "f175",
+        "super": "f176", "large": "f178", "medium": "f180", "small": "f182",
+    },
+}
+
+# 一次抓取同时产出三个维度，统一放在一个快照里（切 Tab 不再重复打上游）
+_rank_snapshot: dict[str, Any] = {"data": {}, "ts": 0.0, "source": ""}
+_rank_lock = asyncio.Lock()
+_universe_cache: dict[str, Any] = {"codes": [], "ts": 0.0}
+UNIVERSE_TTL_SECONDS = 1800
+
+
+def _secid(code: str) -> str:
+    """6 位代码 -> 东财 secid（沪市/沪B 用 1，深市/北交所用 0）。"""
+    return ("1." if code[0] in {"6", "9"} else "0.") + code
+
+
+async def _load_universe() -> list[str]:
+    """全市场 A 股代码（排除 ETF/LOF/债券：只保留 0/3/4/6/8/9 开头）。"""
+    if _universe_cache["codes"] and time.time() - _universe_cache["ts"] < UNIVERSE_TTL_SECONDS:
+        return _universe_cache["codes"]
+
+    async with AsyncSessionLocal() as session:
+        codes = (await session.scalars(select(Stock.code).order_by(Stock.code))).all()
+
+    universe = [
+        c
+        for c in (str(raw or "").strip() for raw in codes)
+        if len(c) == 6 and c.isdigit() and c[0] in {"0", "3", "4", "6", "8", "9"}
+    ]
+    _universe_cache.update({"codes": universe, "ts": time.time()})
+    return universe
+
+
+def _rank_payload(
+    indicator: str,
+    rows: list[dict[str, Any]],
+    source: str,
+    stale: bool,
+    ts: float | None,
+    message: str,
+) -> dict[str, Any]:
+    updated_at = (
+        datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds") if ts else None
+    )
+    return {
+        "indicator": indicator,
+        "rows": rows,
+        "count": len(rows),
+        "source": source,
+        "stale": stale,
+        "updatedAt": updated_at,
+        "message": message,
+    }
+
+
+def _rank_row(item: dict[str, Any], indicator: str) -> dict[str, Any]:
+    """东财 f 码 -> 前端字段；'-' / None / NaN 一律经 _to_float 洗成 None。"""
+    spec = _RANK_SPEC[indicator]
+    return {
+        "code": _normalize_code(item.get("f12")),
+        "name": _clean_scalar(item.get("f14")),
+        "price": _to_float(item.get("f2")),
+        "changePct": _to_float(item.get(spec["pct"])),
+        "mainNetInflow": _to_float(item.get(spec["main"])),
+        "mainNetRatio": _to_float(item.get(spec["main_ratio"])),
+        "superNetInflow": _to_float(item.get(spec["super"])),
+        "largeNetInflow": _to_float(item.get(spec["large"])),
+        "mediumNetInflow": _to_float(item.get(spec["medium"])),
+        "smallNetInflow": _to_float(item.get(spec["small"])),
+    }
+
+
+async def _fetch_rank_batch(
+    client: httpx.AsyncClient, secids: list[str]
+) -> list[dict[str, Any]]:
+    """一次 ulist 批量请求（多网关回退）。"""
+    params = {
+        "fltt": "2",
+        "invt": "2",
+        "ut": RANK_UT,
+        "secids": ",".join(secids),
+        "fields": RANK_FIELDS,
+    }
+    last_exc: Exception | None = None
+    for host in RANK_HOSTS:
+        try:
+            resp = await client.get(f"https://{host}{RANK_PATH}", params=params)
+            if resp.status_code != 200:
+                raise RuntimeError(f"{host} HTTP {resp.status_code}")
+            payload = resp.json() or {}
+            diff = ((payload.get("data") or {}) or {}).get("diff") or []
+            if not diff:
+                raise RuntimeError(f"{host} 返回空 data.diff")
+            return diff
+        except Exception as exc:  # noqa: BLE001 - 换网关重试
+            last_exc = exc
+    raise RuntimeError(f"{secids[0]}~{secids[-1]} 批次失败：{type(last_exc).__name__}: {last_exc}")
+
+
+async def _fetch_rank_all() -> tuple[dict[str, list[dict[str, Any]]], str]:
+    """分批拉全市场资金流（一次请求同时带回今日/5日/10日字段），本地排序取各维度 TOP100。"""
+    codes = await _load_universe()
+    if not codes:
+        raise RuntimeError("stocks 表为空，无法确定全市场代码池")
+
+    batches = [codes[i : i + RANK_BATCH] for i in range(0, len(codes), RANK_BATCH)]
+    semaphore = asyncio.Semaphore(RANK_CONCURRENCY)
+    errors: list[str] = []
+    items_by_code: dict[str, dict[str, Any]] = {}
+
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(6.0),
+        trust_env=False,  # 绕开系统/终端代理，避免代理把东财连接重置
+        headers=RANK_HEADERS,
+        limits=httpx.Limits(max_connections=RANK_CONCURRENCY),
+    ) as client:
+
+        async def run(batch: list[str]) -> None:
+            async with semaphore:
+                try:
+                    items = await _fetch_rank_batch(client, [_secid(c) for c in batch])
+                except Exception as exc:  # noqa: BLE001 - 单批失败不影响整体
+                    errors.append(str(exc))
+                    return
+                for item in items:
+                    code = _normalize_code(item.get("f12"))
+                    if code:
+                        items_by_code[code] = item
+
+        await asyncio.gather(*(run(batch) for batch in batches))
+
+    if not items_by_code:
+        raise RuntimeError("；".join(errors[-3:]) or "全部批次返回空数据")
+
+    # 一次抓取喂三个维度：按各自主力净流入降序，None（停牌/无数据）排最后
+    data: dict[str, list[dict[str, Any]]] = {}
+    for name in _RANK_SPEC:
+        rows = [r for r in (_rank_row(item, name) for item in items_by_code.values()) if r["code"]]
+        rows.sort(key=lambda r: (r["mainNetInflow"] is None, -(r["mainNetInflow"] or 0.0)))
+        data[name] = rows[:RANK_TOP_N]
+
+    ok_batches = len(batches) - len(errors)
+    source = f"eastmoney-ulist {ok_batches}/{len(batches)}批"
+    if errors:
+        logger.warning("资金流排行部分批次失败：%s", errors[-2:])
+    return data, source
+
+
+async def market_rank(indicator: str) -> dict[str, Any]:
+    """全市场主力抢筹榜：5 分钟快照缓存（三个维度共享一次抓取）+ 上次成功兜底 + 可读错误。
+
+    任何上游异常都不会向上抛 500：有快照就回快照并标注 stale/updatedAt，
+    没有快照则返回 rows=[] + 可读的 message。
+    """
+    indicator = indicator if indicator in _RANK_SPEC else "今日"
+
+    def from_snapshot(stale: bool, message: str) -> dict[str, Any]:
+        snap = _rank_snapshot
+        rows = snap["data"].get(indicator) or []
+        source = snap["source"] if not stale else f"cache:{snap['source']}"
+        return _rank_payload(indicator, rows, source, stale, snap["ts"] or None, message)
+
+    if _rank_snapshot["data"] and time.time() - _rank_snapshot["ts"] <= RANK_TTL_SECONDS:
+        return from_snapshot(False, "")
+
+    async with _rank_lock:
+        # 双检：等锁期间可能已被并发请求刷新
+        if _rank_snapshot["data"] and time.time() - _rank_snapshot["ts"] <= RANK_TTL_SECONDS:
+            return from_snapshot(False, "")
+
+        try:
+            data, source = await _fetch_rank_all()
+        except Exception as exc:  # noqa: BLE001 - 外部数据源不可用属于预期分支
+            logger.warning("全市场资金流排行抓取失败：%s", exc)
+            if _rank_snapshot["data"]:
+                age = int(time.time() - _rank_snapshot["ts"])
+                return from_snapshot(
+                    True, f"上游数据源暂不可用，已展示 {age // 60} 分 {age % 60} 秒前的缓存"
+                )
+            return _rank_payload(
+                indicator,
+                [],
+                "",
+                True,
+                None,
+                f"上游数据源暂不可用（东方财富接口连接被重置或限流）：{exc}",
+            )
+
+        _rank_snapshot.update({"data": data, "ts": time.time(), "source": source})
+        return from_snapshot(False, "")
 
 
 # --------------------------------------------------------------------------- #

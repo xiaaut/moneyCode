@@ -353,7 +353,7 @@ my-finance-system/
 | GET | `/api/fund-flow/sync-progress` | 资金流同步进度 |
 | GET | `/api/fund-flow/stock/{code}` | 单股近 60 日资金流 + 龙虎榜（缺/旧自动补拉） |
 | GET | `/api/fund-flow/mini-summary` | `codes=` 近 5 日主力净流入数组 + 5日累计 + 龙虎榜徽章 |
-| GET | `/api/fund-flow/market-rank` | `indicator=今日/5日/10日` 全市场主力净流入排行 |
+| GET | `/api/fund-flow/market-rank` | `indicator=今日/5日/10日` 全市场主力净流入 TOP100；返回 `{rows,count,source,stale,updatedAt,message}`，上游异常**不抛 500**（见 §17） |
 | POST | `/api/lhb/sync` | 龙虎榜同步（汇总 + 持仓/自选席位明细，重入 409） |
 | GET | `/api/lhb/progress` | 龙虎榜同步进度 |
 | GET | `/api/lhb/daily` | `instOnly=` 龙虎榜每日总览（含机构净买） |
@@ -1195,4 +1195,164 @@ UPDATE positions SET sector='黄金'      WHERE code='518880';
 | 板块分组 | 中药 **单组 9 只 26.99%**（改前裂成 9.71% + 17.27%）；白酒 3 只（含 512690）；宽基ETF 8.63%；黄金 0.40%；无 `-`/未分类分组 |
 | 汇总行 | 成本 `204418.29` / 市值 `188085.40` / 盈亏 `-16332.89` / 仓位 `100.00%`，与 API 合计一致 |
 | 510300 / 512690 市值 | 前后端均 `16232.00` / `8932.00`，无 2 位截断尾差 |
+| `npm run build` | 通过 |
+
+## 17. 全市场主力抢筹榜 500 修复（2026-11-21）
+
+### 17.1 现象与根因
+
+`GET /api/fund-flow/market-rank?indicator=今日|5日|10日` 三个维度全部 **HTTP 500（约 0.1s 内失败）**，同日 `/api/lhb/daily`、`/api/fund-flow/stock/{code}` 均正常。
+
+**第 1 层（上游）**：原实现调 `ak.stock_individual_fund_flow_rank()`，该函数按 `total/100` **翻完全部页面**——
+全市场约 5900 只 ≈ **每次点击 50 次 push2 请求**，直接触发东财风控。堆栈：
+
+```
+akshare/stock/flow/stock_fund_em.py:162  stock_individual_fund_flow_rank → r = http.get(url, params)
+akshare/utils/http.py:138                get → request("get", ...)
+akshare/utils/http.py:122                request → _raise_if_push2_ban(url, exc)
+akshare/utils/http.py:97                 _raise_if_push2_ban → raise Push2RateLimitError
+caused by requests.exceptions.ConnectionError:
+    ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))
+    host=push2.eastmoney.com  path=/api/qt/clist/get?fid=f62&pz=100&...
+```
+
+**第 2 层（应用）**：路由直接 `await svc.market_rank()`，无缓存、无异常捕获 → 异常冒泡成裸 500。
+
+**上游探测结论（2026-11-21 实测，`trust_env=False`）**：
+
+| 探测目标 | 结果 |
+|---|---|
+| `push2/push2delay/push2his` 的 `/api/qt/clist/get`（含 http、去 ut、加 cb、换 fs 等 7 种变体） | **全部 RemoteProtocolError**（路径级风控 RST） |
+| `push2his` 的 `/api/qt/stock/kline/get` | 200 ✅ |
+| `push2 / push2his` 的 `/api/qt/ulist.np/get` | **200 ✅**，单次 400 只 0.14s，且自带 f62/f164/f174 多周期资金流字段 |
+| `datacenter-web` / 腾讯 / 新浪 | 200 ✅ |
+
+结论：**东财只封了 `clist` 排名接口，`ulist` 批量接口完全正常**。
+
+### 17.2 修复方案
+
+| 项 | 做法 |
+|---|---|
+| 数据源 | 改为 `ulist.np/get`：从 `stocks` 表取全市场 A 股代码（排除 5/1 开头的基金债券），**500 只/批、4 并发、共 12 批**，一次抓取同时带回今日/5日/10日字段 |
+| 排序 | 本地按对应维度 `mainNetInflow` 降序（None 排最后）取 TOP100，替代上游排序 |
+| 缓存 | 模块级快照 `_rank_snapshot`（**300 秒 TTL，三个维度共享**）+ `asyncio.Lock` 双检，切 Tab 不再打上游（复测 8~13ms） |
+| 容错 | `trust_env=False` 绕开系统/终端代理；三网关回退（push2 → push2his → push2delay）；单批失败不影响整体，日志记 warning |
+| 降级 | 上游失败 → 有快照则回快照并标 `stale=true` + `updatedAt` + "已展示 X 分 Y 秒前的缓存"；无快照则 `rows=[]` + 可读 `message`，**HTTP 200，绝不裸 500** |
+| 数值清洗 | 统一走既有 `_to_float` / `_clean_scalar` / `_normalize_code`：`"-"` / `NaN` / `Inf` → `None`，不参与排序 |
+
+接口返回结构（向后兼容，`rows` 字段不变）：
+
+```json
+{"indicator":"今日","rows":[...],"count":100,"source":"eastmoney-ulist 12/12批",
+ "stale":false,"updatedAt":"2026-11-22T01:45:33+08:00","message":""}
+```
+
+前端 `FundFlow.vue` 只读 `data.rows`，**无需改动**。
+
+### 17.3 验收（2026-11-22 01:4x）
+
+| 维度 | HTTP | 耗时 | count | 榜首 | 字段完整 | 降序 |
+|---|---|---|---|---|---|---|
+| 今日 | 200 | 0.52s（首拉）/ 0.013s（缓存） | 100 | 000530 冰山冷热 +8.93亿 | 无缺失 | ✓ |
+| 5日 | 200 | 0.37s / 0.011s | 100 | 688012 中微公司 +18.85亿 | 无缺失 | ✓ |
+| 10日 | 200 | 10.3s（首拉，含网关回退）/ 0.008s | 100 | 688256 寒武纪 +37.08亿 | 无缺失 | ✓ |
+
+降级分支单测（monkeypatch 抛错）：有快照 → `count=1, stale=true, message="…已展示 10 分 20 秒前的缓存"`；无快照 → `count=0, stale=true` + 可读原因。
+
+## 18. 抽屉图表浮窗裁切修复（2026-11-23）
+
+### 18.1 问题与定位
+
+`FundFlowDrawer.vue` 的两个自绘 SVG 图表都用「光标坐标 + 固定偏移」摆浮窗，**没有翻转与边界钳制**：
+
+| 图表 | 原实现 | 现象 |
+|---|---|---|
+| 股价涨跌 vs 主力吸筹/出货（近 30 日） | `left: hoverPos.x` + CSS `transform: translate(14px, -50%)` | 悬停最后几日，浮窗右半截被卡片/抽屉裁掉 |
+| K 线透视舱 | `left: klineHoverPos.x + 14`、`top: y - 10` | 同上（同一套绝对定位逻辑） |
+
+项目内其余浮窗：`Positions.vue::handleRiskTipMove` 已按视口宽度翻转 + 8px 边距；`.pie-tip` 为固定定位且出现位置在卡片中部，未复现该问题 —— 本次只改抽屉这两个。
+
+### 18.2 修复
+
+新增**共用定位函数**（两个图表共用一份，避免再次分叉）：
+
+```js
+const TOOLTIP_GAP = 14, TOOLTIP_MARGIN = 8;
+function placeTooltip(anchorX, anchorY, tipW, tipH, boxW, boxH) {
+  const maxLeft = Math.max(boxW - TOOLTIP_MARGIN - tipW, TOOLTIP_MARGIN);
+  let left = anchorX + TOOLTIP_GAP;
+  if (left + tipW > boxW - TOOLTIP_MARGIN) {
+    const flipped = anchorX - TOOLTIP_GAP - tipW;      // 右侧放不下 → 翻到左侧
+    left = flipped >= TOOLTIP_MARGIN ? flipped : maxLeft;
+  }
+  left = Math.min(Math.max(left, TOOLTIP_MARGIN), maxLeft);
+  const maxTop = Math.max(boxH - TOOLTIP_MARGIN - tipH, TOOLTIP_MARGIN);
+  const top = Math.min(Math.max(anchorY - tipH / 2, TOOLTIP_MARGIN), maxTop);
+  return { left, top };
+}
+```
+
+- **尺寸测量**：浮窗尺寸不固定（日期/金额位数、K 线有无「距成本」行），首帧用估算尺寸 `170×88 / 180×112` 先定位避免闪到左上角，再在 `requestAnimationFrame` 里按 `offsetWidth/offsetHeight` 校正（rAF 去重，不逐帧刷布局）。
+- **不再用 CSS `transform` 偏移**：全部由 JS 算绝对坐标，杜绝「transform 把浮窗推到容器外」。
+- `pointer-events: none`（原有，保留）+ `z-index: 10 → 30`，浮窗既不拦截 hover（防闪烁），也不会被卡片内其他层遮住。
+
+### 18.3 验收（本地 3017 + 无头 Chrome，达仁堂 600329）
+
+| 图表 | 悬停位置 | 浮窗左边界 | 右边界 | 容器宽 | 是否在界内 |
+|---|---|---|---|---|---|
+| 股价 vs 主力 | 首日（0.5%） | 17 | 162.6 | 690 | ✅ |
+| 股价 vs 主力 | 中间（50%） | 359 | 519 | 690 | ✅ |
+| 股价 vs 主力 | 最新一日（99.5%） | 515 | **672.4** | 690 | ✅（翻转到左侧） |
+| K 线 | 首日 | 17 | 143.9 | 690 | ✅ |
+| K 线 | 最新一日 | 545 | **671.9** | 690 | ✅（翻转到左侧） |
+
+- 两处浮窗计算样式均为 `pointer-events: none` / `z-index: 30`；
+- 最右一日浮窗内容完整（`2026-11-20 / 收盘价 37.47 / 主力净流入 -1165.3万 / 10日累计 -5571.3万`），无裁切；
+- `npm run build`（vue-tsc + vite）通过。
+
+## 19. 🔥 龙虎榜图标永久常亮修复（2026-11-24）
+
+### 19.1 根因
+
+`mini_summary()` 里的判定是 `SELECT DISTINCT code FROM stock_lhb_daily WHERE code IN (...)` —— **没有任何时间条件**。
+而 `run_lhb_sync()` 每次只拉「今日往前 10 天」的数据但**只增不删**，历史行永久留在表里，于是任何上过一次榜的股票 🔥 就永久点亮（000568 泸州老窖 2026-10-30 上榜，25 天后仍在亮）。
+
+### 19.2 修复
+
+**后端** `app/services/fund_flow.py::mini_summary()`：
+
+```python
+lhb_rows = await session.execute(
+    select(StockLhbDaily.code, func.max(StockLhbDaily.trade_date))
+    .where(
+        StockLhbDaily.code.in_(normalized),
+        StockLhbDaily.trade_date >= text("CURRENT_DATE - INTERVAL '7 days'"),
+    )
+    .group_by(StockLhbDaily.code)
+)
+lhb_dates = {code: latest for code, latest in lhb_rows}
+...
+"lhb": latest_lhb is not None,                      # 兼容原有布尔字段
+"lhbDate": latest_lhb.isoformat() if latest_lhb else None,   # 新增：最新上榜日
+```
+
+- 窗口：`CURRENT_DATE - INTERVAL '7 days'`（近 7 个自然日，含今天）；`CURRENT_DATE` 取数据库时区当天，不做应用层推算。
+- 一次性 `GROUP BY` 同时拿到「是否上榜 + 最新日期」，不额外增加查询次数。
+- **不删除任何历史记录**（同步逻辑与 `stock_lhb_daily` 数据均未触碰）。
+
+**前端** `Positions.vue:1346`：`v-if` 逻辑不变，`title` 改为动态日期：
+
+```html
+<span v-if="fundSummary[scope.row.code]?.lhb" class="lhb-badge"
+      :title="`近期龙虎榜 (${fundSummary[scope.row.code]?.lhbDate || '—'})`">🔥</span>
+```
+
+### 19.3 验收
+
+| 断言 | 结果 |
+|---|---|
+| `GET /api/fund-flow/mini-summary?codes=000568` | `lhb: false`、`lhbDate: null`（10-30 已超出 7 日窗口） |
+| 窗口内股票 `000530`（11-20 上榜） | `lhb: true`、`lhbDate: "2026-11-20"` |
+| `stock_lhb_daily` 总行数 | **1422**（改前改后一致，无删除） |
+| 窗口起点核对 | `CURRENT_DATE - INTERVAL '7 days'` = 2026-11-17 |
 | `npm run build` | 通过 |

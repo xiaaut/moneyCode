@@ -3,16 +3,12 @@
     <aside class="left-nav">
       <div class="brand">投资面板</div>
       <div class="daily-sync">
-        <el-button class="sync-btn" :loading="dailySync.running" @click="startDailySync">
-          ⚡ 收盘一键更新
-        </el-button>
+        <el-button class="sync-btn" :loading="dailySync.running" @click="startDailySync"> ⚡ 收盘一键更新 </el-button>
         <div v-if="dailySync.running" class="sync-running">
           <el-progress :percentage="dailySync.percent" :stroke-width="6" :show-text="false" color="#66b1ff" />
           <span class="sync-step">{{ dailySync.current_step }}/4 {{ dailySync.step_label }}…</span>
         </div>
-        <div v-else-if="dailySync.last_completed_at" class="sync-last">
-          上次更新 {{ formatLastCompleted(dailySync.last_completed_at) }}
-        </div>
+        <div v-else-if="dailySync.last_completed_at" class="sync-last">上次更新 {{ formatLastCompleted(dailySync.last_completed_at) }}</div>
       </div>
       <ul class="menu-list">
         <li v-for="item in sideMenus" :key="item.key" :class="{ active: activeMenu === item.key }" @click="activeMenu = item.key">
@@ -86,19 +82,7 @@
 <script setup>
 import { onMounted, provide, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import {
-  Grid,
-  Wallet,
-  Files,
-  DataAnalysis,
-  OfficeBuilding,
-  TrendCharts,
-  Sort,
-  Star,
-  Document,
-  Histogram,
-  Coin,
-} from '@element-plus/icons-vue';
+import { Grid, Wallet, Files, DataAnalysis, OfficeBuilding, TrendCharts, Sort, Star, Document, Histogram, Coin } from '@element-plus/icons-vue';
 import Strategy from './components/Strategy.vue';
 import Positions from './components/Positions.vue';
 import ClosedPositions from './components/ClosedPositions.vue';
@@ -151,7 +135,7 @@ let dailyPollTimer = null;
 const activeMenu = ref('positions');
 const sideMenus = [
   { key: 'positions', label: '持仓股票', icon: Wallet },
-  { key: 'closed', label: '已清仓', icon: Files },
+  { key: 'grid', label: '网格交易', icon: Grid },
   { key: 'market', label: 'A股全市场', icon: Histogram },
   { key: 'msci', label: 'MSCI数据', icon: DataAnalysis },
   { key: 'controller', label: '国资控股', icon: OfficeBuilding },
@@ -159,8 +143,8 @@ const sideMenus = [
   { key: 'strategy', label: '选股策略', icon: TrendCharts },
   { key: 'rebalance', label: '待调仓股票', icon: Sort },
   { key: 'watchlist', label: '观察列表', icon: Star },
-  { key: 'grid', label: '网格交易', icon: Grid },
   { key: 'reports', label: '分析报告', icon: Document },
+  { key: 'closed', label: '已清仓', icon: Files },
 ];
 const menuTitleMap = {
   strategy: '选股策略',

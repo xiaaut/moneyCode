@@ -46,8 +46,12 @@ async def mini_summary(codes: str = Query("", description="逗号分隔的股票
 
 @router.get("/fund-flow/market-rank", summary="全市场主力资金排行")
 async def market_rank(indicator: str = Query("今日", description="今日/5日/10日")) -> dict:
-    rows = await svc.market_rank(indicator)
-    return {"indicator": indicator, "rows": rows}
+    """返回 {indicator, rows, count, source, stale, updatedAt, message}。
+
+    上游不可用时不再抛 500：有缓存则回上次成功数据并标注时间，无缓存则返回
+    rows=[] + 可读的 message，前端表格不会因异常中断。
+    """
+    return await svc.market_rank(indicator)
 
 
 @router.post("/lhb/sync", summary="同步龙虎榜")
