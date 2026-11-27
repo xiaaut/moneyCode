@@ -6,8 +6,7 @@ import FundFlowSpark from './FundFlowSpark.vue';
 import FundFlowDrawer from './FundFlowDrawer.vue';
 
 const PORTFOLIO_API = '/api/portfolio';
-const IMPORT_PLACEHOLDER =
-  '证券代码\t证券名称\t股票余额\t成本价\t现价\n600519\t贵州茅台\t100\t1500.00\t1680.00';
+const IMPORT_PLACEHOLDER = '证券代码\t证券名称\t股票余额\t成本价\t现价\n600519\t贵州茅台\t100\t1500.00\t1680.00';
 
 // 后端统一异常处理器把 detail 包成了 message，两者都兜一下
 function readApiError(payload, fallback) {
@@ -152,8 +151,68 @@ const drawerCode = ref('');
 const drawerName = ref('');
 const drawerValuation = ref(null);
 const addingStock = ref(false);
-const pieTipSector = ref({ visible: false, x: 0, y: 0, text: '' });
-const pieTipStock = ref({ visible: false, x: 0, y: 0, text: '' });
+const pieTipSector = ref({ visible: false, left: 0, top: 0, text: '' });
+const pieTipStock = ref({ visible: false, left: 0, top: 0, text: '' });
+// 浮窗宿主元素（Teleport 到 body，避免被卡片 / overflow 裁切）
+const sectorTipRef = ref(null);
+const stockTipRef = ref(null);
+// 当前悬停的切片：只做「聚焦高亮」，绝不位移/缩放切片本身
+const hoverSlice = ref(null);
+let pieTipRaf = 0;
+
+const PIE_TIP_GAP = 14;
+const PIE_TIP_MARGIN = 8;
+
+// 视口坐标定位：默认光标右下，右侧放不下翻到左侧，上下同理；四周 8px 安全边距
+function placePieTip(clientX, clientY, tipW, tipH) {
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  // 元素尚未渲染/被隐藏时 offsetWidth 为 0，用兜底尺寸，避免按 0 宽计算导致定位到视口外
+  const w = tipW > 0 ? tipW : 140;
+  const h = tipH > 0 ? tipH : 26;
+
+  let left = clientX + PIE_TIP_GAP;
+  if (left + w > vw - PIE_TIP_MARGIN) {
+    const flipped = clientX - PIE_TIP_GAP - w;
+    left = flipped >= PIE_TIP_MARGIN ? flipped : vw - PIE_TIP_MARGIN - w;
+  }
+  left = Math.min(Math.max(left, PIE_TIP_MARGIN), Math.max(vw - PIE_TIP_MARGIN - w, PIE_TIP_MARGIN));
+
+  let top = clientY + PIE_TIP_GAP;
+  if (top + h > vh - PIE_TIP_MARGIN) {
+    const flipped = clientY - PIE_TIP_GAP - h;
+    top = flipped >= PIE_TIP_MARGIN ? flipped : vh - PIE_TIP_MARGIN - h;
+  }
+  top = Math.min(Math.max(top, PIE_TIP_MARGIN), Math.max(vh - PIE_TIP_MARGIN - h, PIE_TIP_MARGIN));
+
+  return { left, top };
+}
+
+// 高亮类：当前切片保持原色，同图其余切片压到 0.35（不再用 brightness，避免灰片被提亮到接近白底）
+function sliceClass(item, type) {
+  const hovered = hoverSlice.value;
+  if (!hovered || hovered.type !== type) return '';
+  return hovered.label === item.label ? 'is-active' : 'is-dimmed';
+}
+
+// 是否当前悬停切片
+function isSliceActive(item, type) {
+  const hovered = hoverSlice.value;
+  return !!hovered && hovered.type === type && hovered.label === item.label;
+}
+
+// 悬停时外半径 +5px（内半径/圆心/角度不变 → 侧边仍与邻片严格共线，零重叠零白缝）
+const SLICE_POP_OUT = 5;
+
+function sliceOuterRadius(item, type) {
+  return PIE_OUTER_R + (isSliceActive(item, type) ? SLICE_POP_OUT : 0);
+}
+
+// 灰色「其他」切片悬停时加深为高对比深石板灰；其余切片维持本色
+function sliceFill(item, type) {
+  if (item.isOther && isSliceActive(item, type)) return OTHER_SLICE_HOVER_COLOR;
+  return item.color;
+}
 
 const addForm = ref({ code: '', costPrice: 0, quantity: 0 });
 const editForm = ref({
@@ -178,9 +237,16 @@ const dividendError = ref('');
 const riskTip = ref({ visible: false, x: 0, y: 0, name: '', reasons: [] });
 let riskTipRowIndex = -1;
 
-const redColumnsWhenProfitPositive = new Set(['code', 'name', 'sector', 'costPrice', 'quantity', 'currentPrice', 'totalCost', 'marketValue', 'profitAmount', 'profitRatio', 'positionRatio']);
+const redColumnsWhenProfitPositive = new Set(['code', 'name', 'sector', 'costPrice', 'quantity', 'currentPrice', 'totalCost', 'marketValue', 'positionRatio']);
 
 const tableCellClassName = ({ row, column }) => {
+  // ⑤ 盈亏额 / 盈亏% 按 A 股习惯：盈利红、亏损绿、零值中性（不再跟随「整行变红」的老样式）
+  if (column.property === 'profitAmount' || column.property === 'profitRatio') {
+    const profit = Number(row.profitAmount) || 0;
+    if (profit > 0) return 'cell-up';
+    if (profit < 0) return 'cell-down';
+    return '';
+  }
   if (row.profitAmount > 0 && redColumnsWhenProfitPositive.has(column.property)) {
     return 'profit-positive-cell';
   }
@@ -244,10 +310,7 @@ function handleRiskTipMove(event) {
   }
 
   // 只数主行（附属行不参与行序），保证与 tableData 一一对应
-  const mainRows = Array.prototype.filter.call(
-    parent.children,
-    el => el.nodeName === 'TR' && !el.classList.contains('actual-sub-row'),
-  );
+  const mainRows = Array.prototype.filter.call(parent.children, el => el.nodeName === 'TR' && !el.classList.contains('actual-sub-row'));
   const rowIndex = mainRows.indexOf(tr);
   const row = tableData.value[rowIndex];
   const risk = row ? evaluateRisk(row) : null;
@@ -278,9 +341,37 @@ function handleRiskTipMove(event) {
 
 const formatMoney = n => Number(n).toFixed(2);
 const formatPercent = n => `${n.toFixed(2)}%`;
-const formatThreeDecimalCell = (_, __, value) => {
+// ④ 金额类（成本金额 / 市值 / 盈亏额）统一 2 位小数
+const formatMoney2Cell = (_, __, value) => {
+  const num = Number(value);
+  return Number.isFinite(num) ? num.toFixed(2) : value;
+};
+// ④ 现价：A 股 2 位、场内 ETF/LOF（51/15/56/58）3 位
+const formatPriceCell = (row, _col, value) => {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return value;
+  return num.toFixed(isFundCode(row?.code) ? 3 : 2);
+};
+// ④ 成本价统一 3 位，保证小数点纵向对齐
+const formatCostPriceCell = (_, __, value) => {
   const num = Number(value);
   return Number.isFinite(num) ? num.toFixed(3) : value;
+};
+// ⑤ 盈亏额：正数补 +（红），零值中性
+const formatSignedMoneyCell = (_, __, value) => {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return value;
+  return `${num > 0 ? '+' : ''}${num.toFixed(2)}`;
+};
+// ⑤ 盈亏%：接口给的是 "-8.36%" 字符串
+const formatSignedPctCell = (_, __, value) => {
+  const num = Number(
+    String(value ?? '')
+      .replace('%', '')
+      .trim(),
+  );
+  if (!Number.isFinite(num)) return value;
+  return `${num > 0 ? '+' : ''}${num.toFixed(2)}%`;
 };
 // 板块列展示：脏后缀 / 占位符统一收敛为「未分类」
 const sectorCellText = (_, __, value) => normalizeSectorLabel(value);
@@ -305,8 +396,7 @@ const toFiniteNumber = value => {
 };
 
 // 严格按「非零即展示」：NaN/空值一律按 0 处理，避免 Number('') === 0 的误判
-const hasActualAdjustment = row =>
-  toFiniteNumber(row?.realizedProfit) !== 0 || toFiniteNumber(row?.dividendAmount) !== 0;
+const hasActualAdjustment = row => toFiniteNumber(row?.realizedProfit) !== 0 || toFiniteNumber(row?.dividendAmount) !== 0;
 
 function formatSigned(value, digits, suffix = '') {
   const rounded = Number(Number(value).toFixed(digits));
@@ -343,23 +433,17 @@ function buildActualSubRowCells(row) {
     },
     { align: 'right' },
     { align: 'right' },
-    { text: `实际 ${actualCost.toFixed(3)}`, align: 'right', className: 'is-strong' },
+    { text: `实际 ${actualCost.toFixed(2)}`, align: 'right', className: 'is-strong' },
     { align: 'right' },
     {
       align: 'right',
       // 盈亏额列只有 ~112px，单行「已落袋 x | 当前获利 y」放不下会被截断，
       // 固定拆成两行（同一列、同一口径），两个数字都完整可见
-      lines: [
-        [{ text: `已落袋 ${landed.toFixed(2)}` }],
-        [{ text: '当前获利 ' }, { text: formatSigned(actualProfit, 2), className: tone }],
-      ],
+      lines: [[{ text: `已落袋 ${landed.toFixed(2)}` }], [{ text: '当前获利 ' }, { text: formatSigned(actualProfit, 2), className: tone }]],
     },
     {
       align: 'right',
-      segments: [
-        { text: '当前 ' },
-        { text: ratioValid ? formatSigned(actualRatio, 2, '%') : '--', className: ratioTone },
-      ],
+      segments: [{ text: '当前 ' }, { text: ratioValid ? formatSigned(actualRatio, 2, '%') : '--', className: ratioTone }],
     },
     { align: 'right' },
     { align: 'center' },
@@ -376,9 +460,7 @@ function buildActualSubRowElement(cells, signature, risk) {
   cells.forEach(cell => {
     const td = document.createElement('td');
     const align = cell.align === 'right' ? 'c-right' : cell.align === 'center' ? 'c-center' : '';
-    td.className = ['el-table__cell', 'actual-sub-cell', align, cell.className || '']
-      .filter(Boolean)
-      .join(' ');
+    td.className = ['el-table__cell', 'actual-sub-cell', align, cell.className || ''].filter(Boolean).join(' ');
     if (cell.lines) {
       cell.lines.forEach(line => {
         const lineEl = document.createElement('span');
@@ -433,9 +515,7 @@ function syncActualSubRows() {
       if (code) rowByCode.set(code, row);
     });
 
-    const mainRows = Array.from(tbody.children).filter(
-      el => el.tagName === 'TR' && el.classList.contains('el-table__row'),
-    );
+    const mainRows = Array.from(tbody.children).filter(el => el.tagName === 'TR' && el.classList.contains('el-table__row'));
 
     mainRows.forEach(tr => {
       const code = String(tr.children[1]?.textContent ?? '').trim();
@@ -480,20 +560,7 @@ const scheduleActualSubRows = () => {
 };
 
 // 影响附属行数值的字段变化 → 重算（排序/重渲染由 MutationObserver 兜底）
-const actualSubRowSignature = computed(() =>
-  tableData.value
-    .map(row =>
-      [
-        row?.code ?? '',
-        toFiniteNumber(row?.realizedProfit),
-        toFiniteNumber(row?.dividendAmount),
-        toFiniteNumber(row?.quantity),
-        toFiniteNumber(row?.totalCost),
-        toFiniteNumber(row?.marketValue),
-      ].join('|'),
-    )
-    .join(';'),
-);
+const actualSubRowSignature = computed(() => tableData.value.map(row => [row?.code ?? '', toFiniteNumber(row?.realizedProfit), toFiniteNumber(row?.dividendAmount), toFiniteNumber(row?.quantity), toFiniteNumber(row?.totalCost), toFiniteNumber(row?.marketValue)].join('|')).join(';'));
 
 watch(actualSubRowSignature, scheduleActualSubRows);
 
@@ -527,11 +594,7 @@ function isToday(iso) {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return false;
   const now = new Date();
-  return (
-    d.getFullYear() === now.getFullYear() &&
-    d.getMonth() === now.getMonth() &&
-    d.getDate() === now.getDate()
-  );
+  return d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
 }
 
 function sortByUpdatedAt(a, b) {
@@ -541,7 +604,24 @@ function sortByUpdatedAt(a, b) {
 }
 const STRATEGY_EPS_YEARS = 3;
 const STRATEGY_HOLD_YEARS = 3;
-const piePalette = ['#3b82f6', '#22c55e', '#f59e0b', '#ef4444', '#a855f7', '#14b8a6', '#f97316', '#64748b', '#ec4899', '#06b6d4'];
+// ③ 高区分度调色板：相邻切片刻意错开色相，13 个板块也不撞色
+const piePalette = ['#3b82f6', '#22c55e', '#eab308', '#ef4444', '#a855f7', '#14b8a6', '#f97316', '#0891b2', '#ec4899', '#84cc16', '#8b5cf6', '#b45309', '#4f46e5', '#f43f5e', '#65a30d', '#0d9488'];
+// 「其他」统一用中性灰，和任何色相都不冲突；悬停时加深为深石板灰提高选中感
+const OTHER_SLICE_COLOR = '#cbd5e1';
+const OTHER_SLICE_HOVER_COLOR = '#64748b';
+// 环图几何：外半径 82 / 内半径 48 / viewBox 220 → 圆心 110，悬停外扩 5px 后仍留 23px 画布余量
+const PIE_OUTER_R = 82;
+const PIE_INNER_R = 48;
+// 板块占比低于该阈值（%）折叠进「其他」，避免环图出现大量发丝切片
+const SECTOR_FOLD_RATIO = 2;
+
+// ③ 环心紧凑金额（亿/万），避免四位数挤爆内圆
+const formatCompactMoney = value => {
+  const num = Number(value) || 0;
+  if (Math.abs(num) >= 1e8) return `${(num / 1e8).toFixed(2)}亿`;
+  if (Math.abs(num) >= 1e4) return `${(num / 1e4).toFixed(2)}万`;
+  return num.toFixed(2);
+};
 
 const totalMarketValueNum = computed(() => tableData.value.reduce((sum, row) => sum + (Number(row.marketValue) || 0), 0));
 
@@ -569,6 +649,7 @@ const sectorBreakdown = computed(() => {
     group.stocks.push({
       name: row.name || '-',
       quantity: qty,
+      marketValue: mv,
       ratio: totalMarketValueNum.value > 0 ? (mv / totalMarketValueNum.value) * 100 : 0,
     });
   });
@@ -597,6 +678,7 @@ const stockBreakdown = computed(() => {
 
 const grandTotals = computed(() => ({
   totalQty: tableData.value.reduce((sum, row) => sum + (Number(row.quantity) || 0), 0),
+  totalMarketValue: tableData.value.reduce((sum, row) => sum + (Number(row.marketValue) || 0), 0),
   totalRatio: sectorBreakdown.value.reduce((sum, item) => sum + item.ratio, 0),
 }));
 
@@ -639,44 +721,91 @@ function buildPieSlices(items) {
 
 function handlePieMove(event, item, type) {
   const target = type === 'sector' ? pieTipSector : pieTipStock;
-  target.value = {
-    visible: true,
-    x: event.clientX + 12,
-    y: event.clientY + 12,
-    text: `${item.label}: ${item.ratio.toFixed(2)}%`,
-  };
+  const tipRef = type === 'sector' ? sectorTipRef : stockTipRef;
+  // 折叠的「其他」切片：浮窗里展开被折叠的板块明细
+  const lines = [`${item.label}: ${item.ratio.toFixed(2)}%`];
+  if (Array.isArray(item.detail) && item.detail.length) lines.push(...item.detail);
+  const text = lines.join('\n');
+  const { clientX, clientY } = event;
+
+  // 只改高亮，不动切片几何
+  hoverSlice.value = { type, label: item.label };
+
+  // 首帧按估算尺寸先落位（避免闪到左上角），下一帧再按真实尺寸校正
+  const estW = Math.min(240, Math.max(132, text.length * 7));
+  const estH = 26 + lines.length * 18;
+  target.value = { visible: true, text, ...placePieTip(clientX, clientY, estW, estH) };
+
+  if (pieTipRaf) cancelAnimationFrame(pieTipRaf);
+  pieTipRaf = requestAnimationFrame(() => {
+    pieTipRaf = 0;
+    const el = tipRef.value;
+    if (!el) return;
+    target.value = {
+      visible: true,
+      text,
+      ...placePieTip(clientX, clientY, el.offsetWidth, el.offsetHeight),
+    };
+  });
 }
 
 function handlePieLeave(type) {
   const target = type === 'sector' ? pieTipSector : pieTipStock;
   target.value.visible = false;
+  hoverSlice.value = null;
 }
 
 const sectorPieData = computed(() => {
-  const rawItems = sectorBreakdown.value
-    .filter(item => item.ratio > 0)
-    .map((item, index) => ({
-      label: item.sector,
-      ratio: Number(item.ratio.toFixed(2)),
-      color: piePalette[index % piePalette.length],
-    }));
-  const items = buildPieSlices(rawItems);
-  return {
-    items,
-  };
+  const rows = sectorBreakdown.value.filter(item => item.ratio > 0);
+  const major = rows.filter(item => item.ratio >= SECTOR_FOLD_RATIO);
+  const minor = rows.filter(item => item.ratio < SECTOR_FOLD_RATIO);
+
+  const rawItems = major.map((item, index) => ({
+    label: item.sector,
+    ratio: Number(item.ratio.toFixed(2)),
+    color: piePalette[index % piePalette.length],
+  }));
+
+  // ③ 尾部小板块折叠成一块灰色「其他」：保证切片总数可控、颜色不重复，
+  //    百分比用 100 - 已展示切片之和 求得，避免浮点误差导致不足 100.00%
+  if (minor.length) {
+    const shown = rawItems.reduce((sum, item) => sum + item.ratio, 0);
+    rawItems.push({
+      label: `其他（${minor.length} 个板块）`,
+      ratio: Number((100 - shown).toFixed(2)),
+      color: OTHER_SLICE_COLOR,
+      isOther: true,
+      // 悬停浮窗展示被折叠的明细
+      detail: minor.map(item => `${item.sector} ${item.ratio.toFixed(2)}%`),
+    });
+  }
+
+  return { items: buildPieSlices(rawItems) };
 });
 
 const stockPieData = computed(() => {
-  const topStocks = stockBreakdown.value.filter(item => item.ratio > 0).slice(0, 10);
+  const rows = stockBreakdown.value.filter(item => item.ratio > 0);
+  const topStocks = rows.slice(0, 10);
   const rawItems = topStocks.map((item, index) => ({
     label: item.name,
     ratio: Number(item.ratio.toFixed(2)),
     color: piePalette[index % piePalette.length],
   }));
-  const items = buildPieSlices(rawItems);
-  return {
-    items,
-  };
+
+  // ① 补「其他（剩余标的）」灰色切片：Top10 只占部分市值，
+  //    不补的话 buildPieSlices 会把 Top10 归一化铺满整圆，面积被放大
+  const restCount = rows.length - topStocks.length;
+  if (restCount > 0) {
+    const shown = rawItems.reduce((sum, item) => sum + item.ratio, 0);
+    rawItems.push({
+      label: `其他（剩余 ${restCount} 只）`,
+      ratio: Number((100 - shown).toFixed(2)),
+      color: OTHER_SLICE_COLOR,
+      isOther: true,
+    });
+  }
+
+  return { items: buildPieSlices(rawItems) };
 });
 
 function recalcRow(row) {
@@ -767,9 +896,7 @@ async function saveTableData() {
   } catch (error) {
     console.error('保存到文件失败:', error);
     const detail = String(error?.message || '');
-    const reason = detail && !/failed to fetch|networkerror/i.test(detail)
-      ? detail
-      : '持仓数据没有写入数据库，请确认开发服务仍在运行';
+    const reason = detail && !/failed to fetch|networkerror/i.test(detail) ? detail : '持仓数据没有写入数据库，请确认开发服务仍在运行';
     ElMessage.error(`保存失败：${reason}`);
   }
 }
@@ -1056,11 +1183,7 @@ async function confirmImport() {
 
   if (importMode.value === 'overwrite') {
     try {
-      await ElMessageBox.confirm(
-        `将用这 ${validRows.length} 只股票替换当前全部 ${tableData.value.length} 条持仓，确定吗？`,
-        '覆盖导入',
-        { confirmButtonText: '覆盖', cancelButtonText: '取消', type: 'warning' },
-      );
+      await ElMessageBox.confirm(`将用这 ${validRows.length} 只股票替换当前全部 ${tableData.value.length} 条持仓，确定吗？`, '覆盖导入', { confirmButtonText: '覆盖', cancelButtonText: '取消', type: 'warning' });
     } catch {
       return;
     }
@@ -1268,7 +1391,6 @@ const getSummaries = ({ columns, data }) => {
   const totalCost = data.reduce((sum, row) => sum + (Number(row.totalCost) || 0), 0);
   const totalMarketValue = data.reduce((sum, row) => sum + (Number(row.marketValue) || 0), 0);
   const totalProfit = data.reduce((sum, row) => sum + (Number(row.profitAmount) || 0), 0);
-  const totalQty = data.reduce((sum, row) => sum + (Number(row.quantity) || 0), 0);
   const totalProfitRatio = totalCost > 0 ? (totalProfit / totalCost) * 100 : 0;
 
   columns.forEach((column, index) => {
@@ -1279,7 +1401,8 @@ const getSummaries = ({ columns, data }) => {
 
     switch (column.property) {
       case 'quantity':
-        sums[index] = formatMoney(totalQty);
+        // ② 股与份量纲不同，汇总行不再相加
+        sums[index] = '-';
         break;
       case 'totalCost':
         sums[index] = formatMoney(totalCost);
@@ -1340,24 +1463,18 @@ watch(appRefreshSignal, () => {
       <el-table-column prop="code" label="代码" min-width="62" align="center" />
       <el-table-column prop="name" label="名称" min-width="84" align="center">
         <template #default="scope">
-          <span class="name-cell" @click="openAnalysisReport(scope.row.code)" title="点击查看财报透视">
-            {{ scope.row.name }}<span class="name-report-icon">📊</span>
-          </span>
-          <span
-            v-if="fundSummary[scope.row.code]?.lhb"
-            class="lhb-badge"
-            :title="`近期龙虎榜 (${fundSummary[scope.row.code]?.lhbDate || '—'})`"
-          >🔥</span>
+          <span class="name-cell" @click="openAnalysisReport(scope.row.code)" title="点击查看财报透视"> {{ scope.row.name }}<span class="name-report-icon">📊</span> </span>
+          <span v-if="fundSummary[scope.row.code]?.lhb" class="lhb-badge" :title="`近期龙虎榜 (${fundSummary[scope.row.code]?.lhbDate || '—'})`">🔥</span>
         </template>
       </el-table-column>
-      <el-table-column prop="sector" label="板块" min-width="74" align="center" show-overflow-tooltip :formatter="sectorCellText" />
-      <el-table-column prop="costPrice" label="成本价" min-width="60" align="right" />
+      <el-table-column prop="sector" label="行业" min-width="74" align="center" show-overflow-tooltip :formatter="sectorCellText" />
+      <el-table-column prop="costPrice" label="成本价" min-width="60" align="right" :formatter="formatCostPriceCell" />
       <el-table-column prop="quantity" label="持仓量" min-width="58" align="right" />
-      <el-table-column prop="currentPrice" label="现价" min-width="56" align="right" :formatter="formatThreeDecimalCell" />
-      <el-table-column prop="totalCost" label="成本金额" min-width="84" align="right" :formatter="formatThreeDecimalCell" />
-      <el-table-column prop="marketValue" label="市值" min-width="80" align="right" :formatter="formatThreeDecimalCell" />
-      <el-table-column prop="profitAmount" label="盈亏额" min-width="78" align="right" :formatter="formatThreeDecimalCell" />
-      <el-table-column prop="profitRatio" label="盈亏%" min-width="60" align="right" />
+      <el-table-column prop="currentPrice" label="现价" min-width="56" align="right" :formatter="formatPriceCell" />
+      <el-table-column prop="totalCost" label="成本金额" min-width="84" align="right" :formatter="formatMoney2Cell" />
+      <el-table-column prop="marketValue" label="市值" min-width="80" align="right" :formatter="formatMoney2Cell" />
+      <el-table-column prop="profitAmount" label="盈亏额" min-width="78" align="right" :formatter="formatSignedMoneyCell" />
+      <el-table-column prop="profitRatio" label="盈亏%" min-width="60" align="right" :formatter="formatSignedPctCell" />
       <el-table-column prop="positionRatio" label="仓位%" min-width="58" align="right" />
 
       <el-table-column label="5日主力" min-width="74" align="center">
@@ -1397,7 +1514,7 @@ watch(appRefreshSignal, () => {
               <tr>
                 <th>所属板块</th>
                 <th>股票名称</th>
-                <th>持仓数量</th>
+                <th>持仓市值</th>
                 <th>仓位占比（%）</th>
               </tr>
             </thead>
@@ -1406,20 +1523,21 @@ watch(appRefreshSignal, () => {
                 <tr v-for="(stock, idx) in sector.stocks" :key="`${sector.sector}-${stock.name}-${idx}`">
                   <td>{{ idx === 0 ? sector.sector : '' }}</td>
                   <td>{{ stock.name }}</td>
-                  <td class="num">{{ stock.quantity }}</td>
+                  <td class="num">{{ stock.marketValue.toFixed(2) }}</td>
                   <td class="num">{{ stock.ratio.toFixed(2) }}%</td>
                 </tr>
-                <tr class="subtotal">
+                <!-- ② 单只标的的板块不再重复渲染汇总行 -->
+                <tr v-if="sector.stocks.length >= 2" class="subtotal">
                   <td>{{ sector.sector }} 汇总</td>
                   <td>-</td>
-                  <td class="num">{{ sector.totalQty }}</td>
+                  <td class="num">{{ sector.totalMarketValue.toFixed(2) }}</td>
                   <td class="num">{{ sector.ratio.toFixed(2) }}%</td>
                 </tr>
               </template>
               <tr class="grand-total">
                 <td>总计</td>
                 <td>-</td>
-                <td class="num">{{ grandTotals.totalQty }}</td>
+                <td class="num">{{ grandTotals.totalMarketValue.toFixed(2) }}</td>
                 <td class="num">{{ grandTotals.totalRatio.toFixed(2) }}%</td>
               </tr>
             </tbody>
@@ -1429,14 +1547,33 @@ watch(appRefreshSignal, () => {
         <div class="pie-panel">
           <div class="pie-card">
             <h4>板块占比</h4>
-            <svg class="pie-svg" viewBox="0 0 220 220" aria-label="板块占比饼图">
+            <svg class="pie-svg" viewBox="0 0 220 220" aria-label="板块占比饼图" shape-rendering="geometricPrecision">
               <g transform="translate(110,110)">
-                <path v-for="item in sectorPieData.items" :key="`sector-slice-${item.label}`" :d="describeDonutArc(item.startAngle, item.endAngle, 82, 48)" :fill="item.color" @mousemove="handlePieMove($event, item, 'sector')" @mouseleave="handlePieLeave('sector')" />
+                <path
+                  v-for="item in sectorPieData.items"
+                  :key="`sector-slice-${item.label}`"
+                  :class="sliceClass(item, 'sector')"
+                  :d="describeDonutArc(item.startAngle, item.endAngle, sliceOuterRadius(item, 'sector'), PIE_INNER_R)"
+                  :fill="sliceFill(item, 'sector')"
+                  :stroke="sliceFill(item, 'sector')"
+                  stroke-width="0.6"
+                  stroke-linejoin="round"
+                  @mousemove="handlePieMove($event, item, 'sector')"
+                  @mouseleave="handlePieLeave('sector')"
+                />
+                <!-- ③ 环心信息：总市值 + 持仓总只数 -->
+                <g class="pie-center">
+                  <text x="0" y="-12" text-anchor="middle" class="pie-center-label">总市值</text>
+                  <text x="0" y="4" text-anchor="middle" class="pie-center-value">{{ formatCompactMoney(totalMarketValueNum) }}</text>
+                  <text x="0" y="21" text-anchor="middle" class="pie-center-label">{{ tableData.length }} 只</text>
+                </g>
               </g>
             </svg>
-            <div v-if="pieTipSector.visible" class="pie-tip" :style="{ left: `${pieTipSector.x}px`, top: `${pieTipSector.y}px` }">
-              {{ pieTipSector.text }}
-            </div>
+            <Teleport to="body">
+              <div v-if="pieTipSector.visible" ref="sectorTipRef" class="pie-tip" :style="{ left: `${pieTipSector.left}px`, top: `${pieTipSector.top}px` }">
+                {{ pieTipSector.text }}
+              </div>
+            </Teleport>
             <ul class="legend">
               <li v-for="item in sectorPieData.items" :key="`sector-${item.label}`">
                 <i :style="{ backgroundColor: item.color }"></i>
@@ -1447,14 +1584,27 @@ watch(appRefreshSignal, () => {
           </div>
           <div class="pie-card">
             <h4>股票占比（Top10）</h4>
-            <svg class="pie-svg" viewBox="0 0 220 220" aria-label="股票占比饼图">
+            <svg class="pie-svg" viewBox="0 0 220 220" aria-label="股票占比饼图" shape-rendering="geometricPrecision">
               <g transform="translate(110,110)">
-                <path v-for="item in stockPieData.items" :key="`stock-slice-${item.label}`" :d="describeDonutArc(item.startAngle, item.endAngle, 82, 48)" :fill="item.color" @mousemove="handlePieMove($event, item, 'stock')" @mouseleave="handlePieLeave('stock')" />
+                <path
+                  v-for="item in stockPieData.items"
+                  :key="`stock-slice-${item.label}`"
+                  :class="sliceClass(item, 'stock')"
+                  :d="describeDonutArc(item.startAngle, item.endAngle, sliceOuterRadius(item, 'stock'), PIE_INNER_R)"
+                  :fill="sliceFill(item, 'stock')"
+                  :stroke="sliceFill(item, 'stock')"
+                  stroke-width="0.6"
+                  stroke-linejoin="round"
+                  @mousemove="handlePieMove($event, item, 'stock')"
+                  @mouseleave="handlePieLeave('stock')"
+                />
               </g>
             </svg>
-            <div v-if="pieTipStock.visible" class="pie-tip" :style="{ left: `${pieTipStock.x}px`, top: `${pieTipStock.y}px` }">
-              {{ pieTipStock.text }}
-            </div>
+            <Teleport to="body">
+              <div v-if="pieTipStock.visible" ref="stockTipRef" class="pie-tip" :style="{ left: `${pieTipStock.left}px`, top: `${pieTipStock.top}px` }">
+                {{ pieTipStock.text }}
+              </div>
+            </Teleport>
             <ul class="legend">
               <li v-for="item in stockPieData.items" :key="`stock-${item.label}`">
                 <i :style="{ backgroundColor: item.color }"></i>
@@ -1470,7 +1620,8 @@ watch(appRefreshSignal, () => {
     <div v-if="riskTip.visible" class="risk-tip" :style="{ left: `${riskTip.x}px`, top: `${riskTip.y}px` }">
       <div class="risk-tip-head">⚠️ 黄底行原因 · {{ riskTip.name }}</div>
       <div v-for="item in riskTip.reasons" :key="item.key" class="risk-tip-line">
-        {{ item.label }} <b>{{ item.value }}</b>（{{ item.rule }}）
+        {{ item.label }} <b>{{ item.value }}</b
+        >（{{ item.rule }}）
       </div>
     </div>
   </div>
@@ -1513,7 +1664,9 @@ watch(appRefreshSignal, () => {
         <div v-if="dividendPreview" class="dividend-card">
           <div class="dividend-summary">最近分红：{{ dividendPreview.summary }}</div>
           <div class="dividend-result">
-            <span>除息后参考成本：<b class="dividend-new-cost">¥{{ Number(dividendPreview.new_cost).toFixed(3) }}</b></span>
+            <span
+              >除息后参考成本：<b class="dividend-new-cost">¥{{ Number(dividendPreview.new_cost).toFixed(3) }}</b></span
+            >
             <el-button size="small" type="primary" plain @click="applyDividendCost">一键填入新成本</el-button>
           </div>
         </div>
@@ -1544,14 +1697,7 @@ watch(appRefreshSignal, () => {
     </template>
   </el-dialog>
   <el-dialog v-model="importDialogVisible" title="批量导入持仓" width="780px">
-    <el-alert
-      type="info"
-      :closable="false"
-      show-icon
-      title="把同花顺 / 券商客户端里的「持仓」表格连表头一起复制，直接粘贴到下面"
-      description="需要包含 代码 / 数量 / 成本价 三列；支持 Tab、逗号、空格分隔，Excel 复制出来的也能用，「合计」行会自动跳过"
-      class="import-tip"
-    />
+    <el-alert type="info" :closable="false" show-icon title="把同花顺 / 券商客户端里的「持仓」表格连表头一起复制，直接粘贴到下面" description="需要包含 代码 / 数量 / 成本价 三列；支持 Tab、逗号、空格分隔，Excel 复制出来的也能用，「合计」行会自动跳过" class="import-tip" />
     <div class="import-mode">
       <span class="import-mode-label">导入方式</span>
       <el-radio-group v-model="importMode">
@@ -1586,7 +1732,6 @@ watch(appRefreshSignal, () => {
 </template>
 
 <style scoped>
-
 .portfolio-container {
   padding: 0;
 }
@@ -1691,27 +1836,33 @@ watch(appRefreshSignal, () => {
   margin: 8px auto 12px;
 }
 
+/* 切片只做透明度过渡，绝不位移或缩放；悬停靠「外半径 +5px + 其余压暗」表达选中 */
 .pie-svg path {
-  transition:
-    transform 0.15s ease,
-    opacity 0.15s ease;
-  transform-origin: center;
+  transition: opacity 0.16s ease;
   cursor: pointer;
 }
 
-.pie-svg path:hover {
-  opacity: 0.9;
-  transform: scale(1.03);
+.pie-svg path.is-dimmed {
+  opacity: 0.35;
+}
+
+/* 当前切片保持原色不透明（不再用 brightness，灰片提亮后接近白底、选中感太弱） */
+.pie-svg path.is-active {
+  opacity: 1;
 }
 
 .pie-tip {
   position: fixed;
   z-index: 9999;
   pointer-events: none;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  max-width: 240px;
   padding: 6px 10px;
   border-radius: 6px;
   color: #fff;
   font-size: 12px;
+  line-height: 1.5;
   background: rgba(17, 24, 39, 0.9);
   box-shadow: 0 8px 16px rgba(0, 0, 0, 0.2);
 }
@@ -1772,6 +1923,33 @@ watch(appRefreshSignal, () => {
 
 :deep(.portfolio-table .profit-positive-cell) {
   color: #f56c6c;
+}
+
+/* ⑤ 盈亏额 / 盈亏%：红涨绿跌（A 股习惯），零值不加类名保持中性 */
+:deep(.portfolio-table .cell-up) {
+  color: #e34d4d;
+  font-weight: 600;
+}
+
+:deep(.portfolio-table .cell-down) {
+  color: #16a34a;
+  font-weight: 600;
+}
+
+/* ③ 环心信息 */
+.pie-center {
+  pointer-events: none;
+}
+
+.pie-center-label {
+  font-size: 10px;
+  fill: #94a3b8;
+}
+
+.pie-center-value {
+  font-size: 14px;
+  font-weight: 700;
+  fill: #1f3d5c;
 }
 
 :deep(.portfolio-table .risk-row td.el-table__cell) {
@@ -2070,5 +2248,4 @@ watch(appRefreshSignal, () => {
   color: #16a34a;
   font-weight: 700;
 }
-
 </style>

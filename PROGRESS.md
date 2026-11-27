@@ -1356,3 +1356,186 @@ lhb_dates = {code: latest for code, latest in lhb_rows}
 | `stock_lhb_daily` 总行数 | **1422**（改前改后一致，无删除） |
 | 窗口起点核对 | `CURRENT_DATE - INTERVAL '7 days'` = 2026-11-17 |
 | `npm run build` | 通过 |
+
+## 20. 持仓页改版「隔离预览」（2026-11-26）
+
+### 20.1 隔离方式（原 `Positions.vue` 零改动）
+
+| 项 | 做法 |
+|---|---|
+| 新文件 | `stock-web/src/components/PositionsPreview.vue`（由 `Positions.vue` 整份复制，2074 行 → 独立演进） |
+| 临时路由 | 本项目没有 vue-router，用「菜单 key + history」实现：`/positions-preview` ↔ `activeMenu='positionsPreview'`。`App.vue` 的 `onMounted` 读 `location.pathname` 直接进预览页，`watch(activeMenu)` 用 `history.replaceState` 同步地址，刷新不丢 |
+| 菜单项 | `sideMenus` 末尾追加 `{ key: 'positionsPreview', label: '持仓改版预览', icon: View }`，`menuTitleMap` 加同名标题 |
+| 回滚 | 删 `PositionsPreview.vue` + 移除 `App.vue` 里 import / 菜单项 / menuTitleMap / 模板分支 / history 同步（共 5 处，均有注释标记） |
+
+`Positions.vue` 校验：改动前后 md5 均为 `25dde2f9678c820e3ffe53cf58b15557`。
+
+### 20.2 五项优化
+
+**① Top10 环图补「其他」切片**（`stockPieData`）
+Top10 之外还有 15 只，原实现把它们丢弃后由 `buildPieSlices` 把 Top10 归一化铺满 360°，面积被放大（实际只占 68%）。
+现补一块灰色 `其他（剩余 15 只）`，占比 = `100 - Σ前10（保留 2 位）`，保证图例百分比之和严格 `100.00%`。
+
+**② 仓位分类表去冗余**（模板 + `sectorBreakdown`）
+- 「XX 汇总」行仅当 `sector.stocks.length >= 2` 时渲染（单只标的板块不再重复一行）；
+- 「持仓数量」列 → 「持仓市值」（2 位小数，分组求和 + 总计同步换）；
+- 主表汇总行「持仓量」→ `-`（股与 ETF 份额不同量纲，不再相加）。
+
+**③ 板块环图**
+- 调色板 10 色 → 16 色且相邻色相错开（蓝/绿/黄/红/紫/青/橙/宝蓝/粉/橄榄…），13 板块不再循环撞色；
+- `占比 < 2%` 的尾部板块折叠为灰色 `其他（N 个板块）`，悬停浮窗按行展示被折叠的明细（`white-space: pre-line`）；
+- 环心新增「总市值 / 紧凑金额（亿·万）/ N 只」，`pointer-events: none` 不挡 hover。
+
+**④ 数值格式**
+| 列 | 规则 |
+|---|---|
+| 成本价 | 统一 `toFixed(3)`（纵向按小数点对齐） |
+| 现价 | 个股 2 位；ETF/LOF（51/15/56/58）3 位（`formatPriceCell`） |
+| 成本金额 / 市值 / 盈亏额 | 统一 2 位（主表 + 汇总行） |
+| 附属行「实际成本金额」 | 3 位 → 2 位（与主表金额一致；「实际成本价」仍 3 位） |
+
+**⑤ 盈亏红绿**（`tableCellClassName` + `formatSignedMoneyCell` / `formatSignedPctCell`）
+盈亏额与盈亏% 按符号上色：盈利 `#e34d4d`（红，补 `+`）、亏损 `#16a34a`（绿）、零值中性；不再沿用「盈利整行变红」的老样式。附属行沿用原有 `is-up / is-down`。
+
+### 20.3 验收（3017 临时端口 + 无头 Chrome）
+
+| 断言 | 结果 |
+|---|---|
+| `/positions-preview` 直达 + 菜单末尾「持仓改版预览」 | ✅ 高亮、标题正确 |
+| 板块环图切片数 / 百分比合计 / 颜色去重 | 10 块（9 大 + 其他）/ **100.00%** / **10 个颜色互不相同** |
+| 折叠浮窗内容 | `其他（4 个板块）: 2.86%` + 航空机场/黄金/化学原料/教育 逐行明细 ✅ |
+| Top10 环图 | 11 块（10 + `其他（剩余 15 只） 31.89%`），合计 **100.00%** ✅ |
+| 分类表 | 表头「持仓市值」；仅中药/白酒/调味发酵品（≥2 只）有汇总行；总计 29 行 ✅ |
+| 主表汇总行 | 持仓量 `-`，成本 206281.19 / 市值 184099.40 / 盈亏 -22181.79 / `100.00%` ✅ |
+| 格式 | 成本价 `4.486/98.273/15.020`；现价 ETF `3.959`、个股 `78.01`；金额 `15836.00` ✅ |
+| 红绿 | `+4422.00 / +147.20%` → `rgb(227,77,77)`；`-2108.00 / -11.75%` → `rgb(22,163,74)` ✅ |
+| 原持仓页 | 市值仍 `15836.000`、Top10 仍 10 块无其他、分类表仍「持仓数量」、环心无文字 ✅ |
+| `npm run build` | 通过 |
+
+## 21. 环图悬停浮窗裁切 + 切片错位/白缝（2026-11-27）
+
+### 21.1 排查结论
+
+打开 `PositionsPreview.vue` 发现 01:13 的版本已包含「Teleport + fixed + 翻转钳制 + is-active/is-dimmed」的骨架，
+本次逐切片实测（768/1280/1680 三种视口 × 两张环图共 21 个切片）确认：浮窗未越界、切片 bbox 无位移，
+但仍存在三处**结构性隐患**，按你的要求一并加固：
+
+| 隐患 | 后果 |
+|---|---|
+| `placePieTip` 直接用 `offsetWidth/offsetHeight` | 元素首帧/隐藏时读到 0，按 0 宽算边界 → 浮窗会被定位到视口外（偶发“右侧冲出”） |
+| 切片只靠 `fill` 无描边 | SVG 抗锯齿在相邻切片边界留下 1px 浅色细缝，压暗到 0.4 时尤其明显（“白缝”） |
+| `.pie-tip` z-index=999 | 低于 Element Plus 浮层（2000+），极端情况会被盖住 |
+
+### 21.2 修复
+
+**① 浮窗（两张环图共用 `placePieTip`）**
+- `position: fixed` + `Teleport to="body"`：脱离 `.pie-card / .allocation-card`，任何祖先的 `overflow/transform` 都不可能裁切；
+- 默认光标右下偏移 14px，右侧不够则翻到左侧，上下同理，四周最小 8px；
+- **新增兜底尺寸**：`const w = tipW > 0 ? tipW : 140`（高度同理 26），元素未测量时也不再算出越界坐标；
+- 首帧用估算尺寸落位、`requestAnimationFrame` 里按真实尺寸校正（避免闪光跳位）；
+- `z-index: 999 → 9999`、`pointer-events: none`、`max-width: 240px` + `white-space: pre-line` + `overflow-wrap: anywhere`（「其他」多行明细自动换行）。
+
+**② 切片（`path`）**
+- 保持 `is-active`（`opacity:1` + `brightness(1.06)`）/ `is-dimmed`（`opacity:0.4`），**无任何 transform/位置变化**；
+- 每个切片加 `:stroke="item.color" stroke-width="0.6" stroke-linejoin="round"`：用同色描边覆盖抗锯齿缝隙，彻底消除白缝；
+- `<svg shape-rendering="geometricPrecision">`，避免低 DPI 下路径取整产生锯齿/偏移。
+
+### 21.3 验收（无头 Chrome，1680×1057 与 1280×800 各跑一遍）
+
+| 断言 | 1680×1057 | 1280×800 |
+|---|---|---|
+| 覆盖切片（板块 10 + 个股 11） | 21 个 | 21 个 |
+| 浮窗越界（任一边距 <8px） | **0 个** | **0 个** |
+| 最小四周边距 | 150px | 68px |
+| 悬停切片 bbox 位移 | **0 个**（dx/dy/dw 全 0） | **0 个** |
+| 浮窗文本与悬停切片一致 | 21/21 | 21/21 |
+| 重点切片 | 今世缘 `margins [1358,217,481,546]`；其他（4 个板块）`[1314,207,293,662]` | 今世缘 `[1040,135,224,546]`；其他 `[995,126,164,534]` |
+| 5 倍放大目视 | 绿色切片鲜艳、其余 0.4 变淡；相邻边界连续**无白缝、无压盖** | — |
+
+`Positions.vue` md5 仍为 `25dde2f9678c820e3ffe53cf58b15557`（未改动）；`npm run build` 通过。
+
+## 22. 环图悬停「外半径微凸 + 灰片高对比」（2026-11-27）
+
+### 22.1 实现
+
+**① 悬停切片外半径 +5px（零重叠 / 零白缝）**
+
+```js
+const PIE_OUTER_R = 82;        // 常态外半径
+const PIE_INNER_R = 48;        // 内半径恒定
+const SLICE_POP_OUT = 5;       // 悬停外扩量
+
+function sliceOuterRadius(item, type) {
+  return PIE_OUTER_R + (isSliceActive(item, type) ? SLICE_POP_OUT : 0);
+}
+// 模板：:d="describeDonutArc(item.startAngle, item.endAngle, sliceOuterRadius(item, 'sector'), PIE_INNER_R)"
+```
+
+- **只改外半径**：圆心、内半径 48、起止角度完全不变 → 两条侧边仍落在同一条射线上，
+  与邻片边界严格共线，既不重叠也不产生缝隙；
+- 路径由 `d` 重算，不用 transform/scale（避免 bbox 中心缩放导致的错位与压盖）。
+
+**② 灰色「其他」切片悬停配色**
+
+```js
+const OTHER_SLICE_COLOR = '#cbd5e1';        // 常态浅灰
+const OTHER_SLICE_HOVER_COLOR = '#64748b';  // 悬停深石板灰
+
+function sliceFill(item, type) {
+  if (item.isOther && isSliceActive(item, type)) return OTHER_SLICE_HOVER_COLOR;
+  return item.color;   // 悬停时 :fill 与 :stroke 同步，避免描边残留浅灰
+}
+```
+
+- 删除 `.is-active { filter: brightness(1.06) }`（灰片提亮后接近白底，选中感反而更弱）；
+- `.is-dimmed { opacity: 0.4 → 0.35 }`；`transition` 只保留 `opacity`；
+- `.is-active { opacity: 1 }`：彩色片靠「原色 + 外凸 + 邻片压暗」表达选中。
+
+**③ viewBox 余量核算**
+
+`viewBox 0 0 220 220` + `<g translate(110,110)>`：常态外缘 82 → 余量 28 单位；
+悬停外缘 87 → 余量 **23 单位**；190px 渲染下 = **19.9px**（要求 ≥8px）。
+上下左右四边对称，凸出的 5px 不会被 SVG 画布裁平。
+
+### 22.2 验收（无头 Chrome 1680×1057，21 个切片逐个悬停）
+
+| 断言 | 结果 |
+|---|---|
+| 悬停切片 `opacity` | 全部 = **1** |
+| 同图其余切片最大 `opacity` | **0.35**（无例外） |
+| 凸出后切片包围盒距 SVG 四边最小值 | **19.9px**（≥8 ✅，无裁切） |
+| 外半径实测增量 | bbox 宽/高增量 ≤ 5 单位（如「中药」+5/+5.6、「今世缘」+4.83/+3.96）；跨度 >90° 的切片因 bbox 同时受切点与端点约束，最大 7.1 单位，仍在画布内 |
+| 灰色「其他（4 个板块）」悬停填充 | `rgb(100,116,139)` = **#64748b**，与邻片 0.35 淡化对比明显 |
+| 彩色切片悬停填充 | 保持原色（如「今世缘」`rgb(34,197,94)`），无 brightness 提亮 |
+| 5 倍放大目视 | 凸出边缘完整、侧边与邻片严丝合缝，**无白缝、无压盖** |
+
+`Positions.vue` md5 `25dde2f9678c820e3ffe53cf58b15557`（未改动）；`npm run build` 通过。
+
+## 23. 持仓改版正式上线 + 预览入口清理（2026-11-27）
+
+### 23.1 替换与清理
+
+| 操作 | 结果 |
+|---|---|
+| `PositionsPreview.vue` 覆盖 `Positions.vue` | 2279 行全量替换，两文件 md5 一致（`0eb959d65d03103d7c5326d60e7b2bcf`） |
+| 删除 `PositionsPreview.vue` | 已移除，`components/` 下仅 `Positions.vue` |
+| `App.vue` 还原 5 处临时代码 | import `PositionsPreview`、菜单项「持仓改版预览」、`menuTitleMap.positionsPreview`、模板分支、`onMounted` pathname 判断 + `watch` 里的 `history.replaceState`（同时移除只为该菜单引入的 `View` 图标） |
+| `git diff stock-web/src/App.vue` | **空**（App.vue 与提交版本完全一致，无任何残留） |
+| 全项目残留扫描 | `grep -E "PositionsPreview\|positions-preview\|positionsPreview" stock-web/`（排除 node_modules/dist）→ **0 命中** |
+
+> §20 记录的临时路由 `/positions-preview` 与左侧菜单入口已随本次清理下线；改版效果全部并入正式「持仓股票」页。
+
+### 23.2 验收（3017 临时端口 + 无头 Chrome，访问 `/`）
+
+| 断言 | 结果 |
+|---|---|
+| 左侧菜单末尾 | `观察列表 / 分析报告 / 已清仓`（无「持仓改版预览」） |
+| 分类表表头 | 所属板块 / 股票名称 / **持仓市值** / 仓位占比（%） |
+| 主表 510300 | 成本价 `4.486`、现价 `3.959`（ETF 3 位）、市值 `15836.00`（2 位）、盈亏 `-2108.00`（绿） |
+| 环心 | 总市值 / `18.41万` / `25 只` |
+| 个股环图 | 11 块，末块 `其他（剩余 15 只） 31.89%` |
+| 汇总行 | 持仓量 `-`；成本 `206281.19` / 市值 `184099.40` / 盈亏 `-22181.79` / `100.00%` |
+| 控制台 | 无 error / 无未捕获异常 |
+| `npm run build` | 通过（vue-tsc + vite，1.82s） |
+
+改动文件：`stock-web/src/components/Positions.vue`（覆盖）、`PROGRESS.md`；`App.vue` 已回到原状。未执行 `git commit`。
