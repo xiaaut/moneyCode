@@ -8,6 +8,12 @@
       "options": {
         "cwd": "${workspaceFolder}"
       },
+      "windows": {
+        "command": ".\\.venv\\Scripts\\uvicorn.exe app.main:app --host 0.0.0.0 --port 8000 --reload --reload-dir app",
+        "options": {
+          "cwd": "${workspaceFolder}/stock-service"
+        }
+      },
       "isBackground": true,
       "problemMatcher": [],
       "presentation": {
@@ -28,6 +34,12 @@
       "command": "bash .vscode/scripts/frontend.sh",
       "options": {
         "cwd": "${workspaceFolder}"
+      },
+      "windows": {
+        "command": "pnpm dev",
+        "options": {
+          "cwd": "${workspaceFolder}/stock-web"
+        }
       },
       "isBackground": true,
       "problemMatcher": [],

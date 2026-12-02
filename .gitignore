@@ -1,25 +1,34 @@
-# 系统文件
+# 系统与日志
 .logs/
 *.pid
+*.log
 .DS_Store
 Thumbs.db
-*.log
 
-# 前端工程
-stock-web/node_modules/
-stock-web/dist/
-stock-web/.vite/
-
-# 忽略 WorkBuddy 验证构建产生的临时打包产物
+# AI 工具私有配置、状态与临时构建产物（Mac / Windows 互不污染）
+.workbuddy/
+.antigravitycli/
+.antigravity/
+.gemini/
 dist-verify/
 **/dist-verify/
 
+# 前端工程（同时覆盖根目录遗留目录与 stock-web/，防止误生成 npm 锁文件）
+node_modules/
+dist/
+.vite/
+package-lock.json
+
 # 后端工程
-stock-service/venv/
-stock-service/.venv/
-stock-service/__pycache__/
-stock-service/*.pyc
+venv/
+.venv/
 stock-service/.env
+**/__pycache__/
+*.py[cod]
+pip-build-tracker-*/
+pip-ephem-wheel-cache-*/
+pip-install-*/
+pip-unpack-*/
 
 # 历史缓存与私有数据
-stock-web/data/cache/
+data/cache/
