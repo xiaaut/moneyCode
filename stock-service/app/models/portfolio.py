@@ -104,3 +104,28 @@ class TradeHistory(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+
+
+class PositionCostTrade(Base):
+    """买卖流水（纯买价核算专用）。
+
+    只记 BUY / SELL 两种方向，**不记分红**（分红继续用 positions.dividend_amount 总额）。
+    与 trade_history（已清仓归档）互不干扰。
+    """
+
+    __tablename__ = "position_cost_trades"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    code: Mapped[str] = mapped_column(
+        String(16), nullable=False, index=True, comment="证券代码（6 位）"
+    )
+    trade_date: Mapped[date] = mapped_column(Date, nullable=False, comment="成交日期")
+    direction: Mapped[str] = mapped_column(String(4), nullable=False, comment="BUY / SELL")
+    price: Mapped[Decimal] = mapped_column(Numeric(14, 4), nullable=False, comment="成交价")
+    quantity: Mapped[int] = mapped_column(Integer, nullable=False, comment="成交股数")
+    fee: Mapped[Decimal] = mapped_column(
+        Numeric(18, 2), nullable=False, server_default=text("0"), comment="手续费（默认 0）"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )

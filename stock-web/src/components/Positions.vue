@@ -4,6 +4,7 @@ import { ElMessage, ElMessageBox } from 'element-plus';
 import { isFundCode, mergeHoldings, normalizeSectorText, parseHoldingsText, resolveSector } from '../utils/holdingsImport.js';
 import FundFlowSpark from './FundFlowSpark.vue';
 import FundFlowDrawer from './FundFlowDrawer.vue';
+import RealProfitDrawer from './RealProfitDrawer.vue';
 
 const PORTFOLIO_API = '/api/portfolio';
 const IMPORT_PLACEHOLDER = '证券代码\t证券名称\t股票余额\t成本价\t现价\n600519\t贵州茅台\t100\t1500.00\t1680.00';
@@ -229,9 +230,6 @@ const editForm = ref({
   eps3y: '-',
 });
 // 分红除权成本试算
-const dividendLoading = ref(false);
-const dividendPreview = ref(null);
-const dividendError = ref('');
 
 // 黄底行悬停说明
 const riskTip = ref({ visible: false, x: 0, y: 0, name: '', reasons: [] });
@@ -293,7 +291,57 @@ function evaluateRisk(row) {
   return reasons.length ? { reasons } : null;
 }
 
-const tableRowClassName = ({ row }) => (evaluateRisk(row) ? 'risk-row' : '');
+// ---- 两级排序：空仓（quantity<=0）永远沉底，组内再按当前列排序 ----
+const sortState = ref({ prop: '', order: '' });
+const TEXT_SORT_PROPS = new Set(['code', 'name', 'sector']);
+
+function sortValueOf(row, prop) {
+  if (prop === 'updatedAt') return row?.updatedAt ? new Date(row.updatedAt).getTime() : 0;
+  if (TEXT_SORT_PROPS.has(prop)) return String(row?.[prop] ?? '');
+  const num = Number(String(row?.[prop] ?? '').replace('%', '').trim());
+  return Number.isFinite(num) ? num : 0;
+}
+
+const displayData = computed(() => {
+  const rows = Array.isArray(tableData.value) ? tableData.value : [];
+  const holding = rows.filter(row => Number(row.quantity) > 0);
+  const empty = rows.filter(row => Number(row.quantity) <= 0);
+  const { prop, order } = sortState.value;
+  if (prop && order) {
+    const dir = order === 'ascending' ? 1 : -1;
+    const cmp = (a, b) => {
+      const va = sortValueOf(a, prop);
+      const vb = sortValueOf(b, prop);
+      if (typeof va === 'string' || typeof vb === 'string') {
+        return String(va).localeCompare(String(vb), 'zh-CN') * dir;
+      }
+      return (va - vb) * dir;
+    };
+    holding.sort(cmp);
+    empty.sort(cmp);
+  }
+  return [...holding, ...empty];
+});
+
+function handleSortChange({ prop, order }) {
+  sortState.value = { prop: prop || '', order: order || '' };
+}
+
+// 第一条空仓行的下标（displayData 内）——用于只给「首条」空仓行画分隔线
+const firstEmptyIndex = computed(() => displayData.value.findIndex(row => Number(row.quantity) <= 0));
+
+const tableRowClassName = ({ row, rowIndex }) => {
+  const classes = [];
+  const empty = isEmptyRow(row);
+  // 空仓行不参与风险黄底（避免与灰显叠加、也不再弹风险说明）
+  if (!empty && evaluateRisk(row)) classes.push('risk-row');
+  if (empty) {
+    classes.push('is-empty-position');
+    // 上方还有在持股时，仅第一条空仓行顶部画虚线做分区
+    if (rowIndex === firstEmptyIndex.value && rowIndex > 0) classes.push('is-first-empty-position');
+  }
+  return classes.join(' ');
+};
 
 function hideRiskTip() {
   riskTipRowIndex = -1;
@@ -342,7 +390,11 @@ function handleRiskTipMove(event) {
 const formatMoney = n => Number(n).toFixed(2);
 const formatPercent = n => `${n.toFixed(2)}%`;
 // ④ 金额类（成本金额 / 市值 / 盈亏额）统一 2 位小数
-const formatMoney2Cell = (_, __, value) => {
+// 空仓（持仓 <= 0）：与在持股共用同一行结构，但账面列统一显示 --
+const isEmptyRow = row => Number(row?.quantity) <= 0;
+
+const formatMoney2Cell = (row, _col, value) => {
+  if (isEmptyRow(row)) return '--';
   const num = Number(value);
   return Number.isFinite(num) ? num.toFixed(2) : value;
 };
@@ -353,18 +405,23 @@ const formatPriceCell = (row, _col, value) => {
   return num.toFixed(isFundCode(row?.code) ? 3 : 2);
 };
 // ④ 成本价统一 3 位，保证小数点纵向对齐
-const formatCostPriceCell = (_, __, value) => {
+const formatCostPriceCell = (row, _col, value) => {
+  if (isEmptyRow(row)) return '--';
   const num = Number(value);
   return Number.isFinite(num) ? num.toFixed(3) : value;
 };
 // ⑤ 盈亏额：正数补 +（红），零值中性
-const formatSignedMoneyCell = (_, __, value) => {
+const formatSignedMoneyCell = (row, _col, value) => {
+  if (isEmptyRow(row)) return '--';
   const num = Number(value);
   if (!Number.isFinite(num)) return value;
   return `${num > 0 ? '+' : ''}${num.toFixed(2)}`;
 };
 // ⑤ 盈亏%：接口给的是 "-8.36%" 字符串
-const formatSignedPctCell = (_, __, value) => {
+const formatRatioCell = (row, _col, value) => (isEmptyRow(row) ? '--' : value);
+
+const formatSignedPctCell = (row, _col, value) => {
+  if (isEmptyRow(row)) return '--';
   const num = Number(
     String(value ?? '')
       .replace('%', '')
@@ -385,6 +442,24 @@ const sectorCellText = (_, __, value) => normalizeSectorLabel(value);
 //   当前实际盈亏% = 当前实际获利 / 实际成本金额 * 100
 // 主行与「汇总」行完全不参与本段计算，数据源仍是后端返回的摊薄成本/盈亏。
 // ---------------------------------------------------------------------------
+// ---- 买卖流水抽屉：纯买价来源标签点击后补录/核对买卖流水 ----
+const costDrawer = ref({ visible: false, code: '', name: '' });
+
+function openCostDrawer(row) {
+  costDrawer.value = {
+    visible: true,
+    code: String(row?.code ?? ''),
+    name: String(row?.name ?? ''),
+  };
+}
+
+async function onCostTradesUpdated() {
+  // 流水变更会改变 pureCost（后端实时核算），重新拉一次持仓让副行同步
+  await loadTableDataFromFile();
+  refreshDerivedFields(false);
+  scheduleActualSubRows();
+}
+
 const ACTUAL_SUBROW_CLASS = 'actual-sub-row';
 const portfolioTableRef = ref(null);
 let actualSubRowObserver = null;
@@ -395,8 +470,8 @@ const toFiniteNumber = value => {
   return Number.isFinite(num) ? num : 0;
 };
 
-// 严格按「非零即展示」：NaN/空值一律按 0 处理，避免 Number('') === 0 的误判
-const hasActualAdjustment = row => toFiniteNumber(row?.realizedProfit) !== 0 || toFiniteNumber(row?.dividendAmount) !== 0;
+// 纯买价副行：是否展示由后端 pureCost.showSubRow 决定（场景 1 隐藏）
+const hasActualAdjustment = row => Number(row?.quantity) > 0 && Boolean(row?.pureCost?.showSubRow);
 
 function formatSigned(value, digits, suffix = '') {
   const rounded = Number(Number(value).toFixed(digits));
@@ -405,45 +480,112 @@ function formatSigned(value, digits, suffix = '') {
   return `${sign}${Math.abs(rounded).toFixed(digits)}${suffix}`;
 }
 
-function buildActualSubRowCells(row) {
-  const quantity = toFiniteNumber(row?.quantity);
-  const totalCost = toFiniteNumber(row?.totalCost);
-  const marketValue = toFiniteNumber(row?.marketValue);
-  const landed = toFiniteNumber(row?.realizedProfit) + toFiniteNumber(row?.dividendAmount);
-  const actualCost = totalCost + landed;
-  const actualPrice = quantity > 0 ? actualCost / quantity : 0;
-  const actualProfit = marketValue - actualCost;
-  // 负数做T可能把实际成本压到 <= 0，此处必须兜底，否则会出现 NaN / Infinity
-  const ratioValid = actualCost > 0;
-  const actualRatio = ratioValid ? (actualProfit / actualCost) * 100 : 0;
-  const tone = actualProfit > 0 ? 'is-up' : actualProfit < 0 ? 'is-down' : '';
-  const ratioTone = ratioValid ? tone : 'is-muted';
+// 与主表 formatMoney2Cell / formatSignedMoneyCell 完全同口径：纯 toFixed，不加千分位
+function formatAmount2(value) {
+  return Number(toFiniteNumber(value)).toFixed(2);
+}
 
-  // 与主表列顺序严格一一对应：序号/代码/名称/板块/成本价/持仓量/现价/成本金额/
-  // 市值/盈亏额/盈亏%/仓位%/5日主力/修改时间/操作（无关列留空）
+function formatSignedAmount2(value) {
+  const num = Number(toFiniteNumber(value));
+  const sign = num > 0 ? '+' : num < 0 ? '-' : '';
+  return `${sign}${Math.abs(num).toFixed(2)}`;
+}
+
+function buildActualSubRowCells(row) {
+  const pc = row?.pureCost;
+  if (!pc || !pc.showSubRow) return null;
+
+  const qty = toFiniteNumber(pc.currentQuantity);
+  const purePrice = toFiniteNumber(pc.pureCostPrice);
+  const pureAmount = toFiniteNumber(pc.pureCostAmount);
+  const holdingPnl = toFiniteNumber(pc.holdingPnl);
+  const holdingPct = toFiniteNumber(pc.holdingPnlPct);
+  const dividend = toFiniteNumber(pc.dividendAmount);
+  const sellPnl = toFiniteNumber(pc.sellPnl);
+  const fallback = Boolean(pc.isFallback);
+
+  const tone = holdingPnl > 0 ? 'is-up' : holdingPnl < 0 ? 'is-down' : '';
+  const pctTone = holdingPct > 0 ? 'is-up' : holdingPct < 0 ? 'is-down' : '';
+  const priceTip = fallback
+    ? '除息口径，补录买卖流水后切换为纯买价'
+    : '不含分红和做T盈亏的纯买价基准';
+
+  // 盈亏额上行：只列非零项；兜底态给出提示，避免把「未拆分」误读成 0
+  const upperParts = [];
+  if (!fallback) {
+    if (Math.abs(dividend) > 0.005) upperParts.push(`分红 ${formatAmount2(dividend)}`);
+    if (Math.abs(sellPnl) > 0.005) upperParts.push(`卖出 ${formatSignedAmount2(sellPnl)}`);
+  }
+  const upperText = fallback
+    ? '暂未拆分'
+    : upperParts.length
+      ? upperParts.join(' | ')
+      : '无分红/卖出';
+
+  const tag = fallback
+    ? { kind: 'pending', label: '待补流水', clickable: true }
+    : pc.source === 'trades'
+      ? { kind: 'trades', label: '流水核算', clickable: true }
+      : { kind: 'formula', label: '公式推导', clickable: false };
+
+  // 流水结余股数 ≠ 当前持仓：在来源标签下方亮橙色告警徽章，点击直接补录
+  const balanceQty = toFiniteNumber(pc.tradeBalanceQty);
+  const holdQty = toFiniteNumber(row?.quantity);
+  const qtyDiff = balanceQty - holdQty;
+  const mismatchBadge =
+    pc.source === 'trades' && pc.qtyMismatch
+      ? {
+          text: qtyDiff < 0 ? `流水少记 ${Math.abs(qtyDiff)} 股` : `流水多记 ${qtyDiff} 股`,
+          tag: 'warn',
+          clickable: true,
+          onClick: () => openCostDrawer(row),
+          title: `流水结余 ${balanceQty} 股 ≠ 当前持仓 ${holdQty} 股，点击补录最新买卖记录`,
+        }
+      : null;
+
+  // 与主表列顺序一一对应：序号/代码/名称/板块/成本价/持仓量/现价/成本金额/市值/
+  // 盈亏额/盈亏%/仓位%/5日主力/修改时间/操作（无关列留空）
   return [
     { align: 'center' },
     { align: 'center' },
     { align: 'center' },
-    { text: '↳ 实际持仓还原', align: 'center', className: 'is-muted' },
     {
-      text: quantity > 0 ? `实际 ${actualPrice.toFixed(3)}` : '实际 --',
+      align: 'center',
+      // 行业列只有 ~86px：说明与来源标签分两行，避免被截断
+      lines: [
+        [{ text: '↳ 纯买价还原', className: 'pure-caption' }],
+        [{ text: tag.label, tag: tag.kind, clickable: tag.clickable, onClick: () => openCostDrawer(row) }],
+        ...(mismatchBadge ? [[mismatchBadge]] : []),
+      ],
+    },
+    {
+      // 兜底态用「除息」前缀，避免把除息口径误读成纯买价
+      text: qty > 0 ? `${fallback ? '除息' : '纯买'} ${purePrice.toFixed(3)}` : `${fallback ? '除息' : '纯买'} --`,
       align: 'right',
       className: 'is-strong',
+      title: priceTip,
     },
     { align: 'right' },
     { align: 'right' },
-    { text: `实际 ${actualCost.toFixed(2)}`, align: 'right', className: 'is-strong' },
-    { align: 'right' },
     {
+      text: `${fallback ? '除息本' : '纯本'} ${formatAmount2(pureAmount)}`,
       align: 'right',
-      // 盈亏额列只有 ~112px，单行「已落袋 x | 当前获利 y」放不下会被截断，
-      // 固定拆成两行（同一列、同一口径），两个数字都完整可见
-      lines: [[{ text: `已落袋 ${landed.toFixed(2)}` }], [{ text: '当前获利 ' }, { text: formatSigned(actualProfit, 2), className: tone }]],
+      className: 'is-strong',
+      title: fallback ? '除息口径成本额（摊薄成本 + 卖出盈亏），补录流水后切换为纯买' : '纯买均价 × 当前持仓股数',
+    },
+    {
+      // 市值 + 盈亏额 合并借宽：上行「分红 / 卖出」向左借用市值列空间，
+      // 下行「现卖价差」精准落在主行总盈亏数字下方；colspan=2 保证总列数不变。
+      colspan: 2,
+      align: 'right',
+      lines: [
+        [{ text: upperText, className: 'is-muted subrow-mini' }],
+        [{ text: '现卖价差 ' }, { text: formatSignedAmount2(holdingPnl), className: tone }],
+      ],
     },
     {
       align: 'right',
-      segments: [{ text: '当前 ' }, { text: ratioValid ? formatSigned(actualRatio, 2, '%') : '--', className: ratioTone }],
+      segments: [{ text: '价差 ' }, { text: formatSigned(holdingPct, 2, '%'), className: pctTone }],
     },
     { align: 'right' },
     { align: 'center' },
@@ -457,30 +599,47 @@ function buildActualSubRowElement(cells, signature, risk) {
   tr.className = `${ACTUAL_SUBROW_CLASS}${risk ? ' actual-sub-row--risk' : ''}`;
   tr.dataset.signature = signature;
 
+  // 纯买价来源标签：可点击时打开买卖流水抽屉
+  const makeSegment = segment => {
+    if (segment.tag) {
+      const tagEl = document.createElement('span');
+      tagEl.className = `pure-tag pure-tag--${segment.tag}${segment.clickable ? ' is-clickable' : ''}`;
+      tagEl.textContent = segment.text;
+      tagEl.title = segment.title || (segment.clickable ? '点击管理买卖流水' : '');
+      if (segment.clickable && typeof segment.onClick === 'function') {
+        tagEl.addEventListener('click', event => {
+          event.stopPropagation();
+          segment.onClick();
+        });
+      }
+      return tagEl;
+    }
+    const span = document.createElement('span');
+    span.textContent = segment.text;
+    if (segment.className) span.className = segment.className;
+    return span;
+  };
+
   cells.forEach(cell => {
     const td = document.createElement('td');
+    if (cell.colspan && cell.colspan > 1) td.colSpan = cell.colspan;
     const align = cell.align === 'right' ? 'c-right' : cell.align === 'center' ? 'c-center' : '';
     td.className = ['el-table__cell', 'actual-sub-cell', align, cell.className || ''].filter(Boolean).join(' ');
+    if (cell.title) td.title = cell.title;
     if (cell.lines) {
       cell.lines.forEach(line => {
         const lineEl = document.createElement('span');
         lineEl.className = 'subrow-line';
         line.forEach(segment => {
           if (!segment.text) return;
-          const span = document.createElement('span');
-          span.textContent = segment.text;
-          if (segment.className) span.className = segment.className;
-          lineEl.appendChild(span);
+          lineEl.appendChild(makeSegment(segment));
         });
         td.appendChild(lineEl);
       });
     } else if (cell.segments) {
       cell.segments.forEach(segment => {
         if (!segment.text) return;
-        const span = document.createElement('span');
-        span.textContent = segment.text;
-        if (segment.className) span.className = segment.className;
-        td.appendChild(span);
+        td.appendChild(makeSegment(segment));
       });
     } else if (cell.text) {
       td.textContent = cell.text;
@@ -560,7 +719,69 @@ const scheduleActualSubRows = () => {
 };
 
 // 影响附属行数值的字段变化 → 重算（排序/重渲染由 MutationObserver 兜底）
-const actualSubRowSignature = computed(() => tableData.value.map(row => [row?.code ?? '', toFiniteNumber(row?.realizedProfit), toFiniteNumber(row?.dividendAmount), toFiniteNumber(row?.quantity), toFiniteNumber(row?.totalCost), toFiniteNumber(row?.marketValue)].join('|')).join(';'));
+// 表底「全仓纯买真实水位」：有副行的按 pureCostAmount 计，否则用主行成本金额
+const pureCostSummary = computed(() => {
+  let totalPureCost = 0;
+  let totalMarketValue = 0;
+  let sumDividend = 0;
+  let totalMainPnl = 0;
+  let pendingCount = 0;
+
+  tableData.value.forEach(raw => {
+    // 空仓沉底行不计入真实水位（避免残余成本/分红干扰总本金与已落袋拆分）
+    if (Number(raw?.quantity) <= 0) return;
+    const row = raw;
+    const pc = row?.pureCost;
+    const marketValue = toFiniteNumber(row?.marketValue);
+    totalMarketValue += marketValue;
+    totalMainPnl += toFiniteNumber(row?.profitAmount);
+    sumDividend += toFiniteNumber(row?.dividendAmount);
+    if (pc && pc.showSubRow) totalPureCost += toFiniteNumber(pc.pureCostAmount);
+    else totalPureCost += toFiniteNumber(row?.totalCost);
+    if (pc?.source === 'pending') pendingCount += 1;
+  });
+
+  const totalHoldingPnl = Number((totalMarketValue - totalPureCost).toFixed(2));
+  const totalHoldingPnlPct = totalPureCost > 0 ? Number(((totalHoldingPnl / totalPureCost) * 100).toFixed(2)) : 0;
+  // 已落袋合计 = 主表总盈亏 - 现卖价差；用反推消除浮点尾差
+  const landedTotal = Number((totalMainPnl - totalHoldingPnl).toFixed(2));
+  const sumSellPnl = Number((totalMainPnl - sumDividend - totalHoldingPnl).toFixed(2));
+
+  return {
+    totalPureCost: Number(totalPureCost.toFixed(2)),
+    totalMarketValue: Number(totalMarketValue.toFixed(2)),
+    totalHoldingPnl,
+    totalHoldingPnlPct,
+    sumDividend: Number(sumDividend.toFixed(2)),
+    sumSellPnl,
+    landedTotal,
+    totalMainPnl: Number(totalMainPnl.toFixed(2)),
+    pendingCount,
+  };
+});
+
+const pureCostSummaryTone = computed(() =>
+  pureCostSummary.value.totalHoldingPnl > 0 ? 'is-up' : pureCostSummary.value.totalHoldingPnl < 0 ? 'is-down' : '',
+);
+
+const actualSubRowSignature = computed(() =>
+  tableData.value
+    .map(row => {
+      const pc = row?.pureCost || {};
+      return [
+        row?.code ?? '',
+        pc.scenario ?? '',
+        pc.source ?? '',
+        toFiniteNumber(pc.pureCostAmount),
+        toFiniteNumber(pc.holdingPnl),
+        toFiniteNumber(pc.holdingPnlPct),
+        toFiniteNumber(pc.sellPnl),
+        toFiniteNumber(pc.dividendAmount),
+        toFiniteNumber(pc.currentQuantity),
+      ].join('|');
+    })
+    .join(';'),
+);
 
 watch(actualSubRowSignature, scheduleActualSubRows);
 
@@ -587,14 +808,6 @@ function formatUpdatedDate(iso) {
 function formatUpdatedClock(iso) {
   const text = formatUpdatedAt(iso);
   return text === '—' ? '' : text.slice(11);
-}
-
-function isToday(iso) {
-  if (!iso) return false;
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return false;
-  const now = new Date();
-  return d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
 }
 
 function sortByUpdatedAt(a, b) {
@@ -1294,50 +1507,39 @@ function openEditDialog(row) {
     eps: String(row.eps ?? '-'),
     eps3y: String(row.eps3y ?? '-'),
   };
-  // 清空上次分红试算结果
-  dividendPreview.value = null;
-  dividendError.value = '';
   editDialogVisible.value = true;
-}
-
-async function doDividendPreview() {
-  const code = String(editForm.value.code || '').trim();
-  const cost = Number(editForm.value.costPrice) || 0;
-  const shares = Number(editForm.value.quantity) || 0;
-  if (!/^\d{6}$/.test(code)) {
-    ElMessage.warning('股票代码无效，无法试算');
-    return;
-  }
-  dividendLoading.value = true;
-  dividendError.value = '';
-  dividendPreview.value = null;
-  try {
-    const qs = new URLSearchParams({ current_cost: String(cost), current_shares: String(shares) });
-    const resp = await fetch(`${PORTFOLIO_API}/positions/${code}/dividend-preview?${qs.toString()}`);
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new Error(readApiError(data, `HTTP ${resp.status}`));
-    if (!data.found) {
-      dividendError.value = data.message || '未查到分红记录';
-    } else {
-      dividendPreview.value = data;
-    }
-  } catch (error) {
-    dividendError.value = error.message || '试算失败';
-  } finally {
-    dividendLoading.value = false;
-  }
-}
-
-function applyDividendCost() {
-  if (!dividendPreview.value || !(Number(dividendPreview.value.new_cost) > 0)) return;
-  editForm.value.costPrice = Number(dividendPreview.value.new_cost);
-  ElMessage.success(`已填入除息后成本 ¥${dividendPreview.value.new_cost.toFixed(3)}`);
 }
 
 async function confirmEdit() {
   const idx = tableData.value.findIndex(item => item.id === editingRowId.value);
   if (idx < 0) return;
   const row = tableData.value[idx];
+  const prevQuantity = Number(row.quantity) || 0;
+
+  // 清仓（>0 → 0）且仍有分红/做T/流水：询问是否重置本轮账目
+  const nextQuantity = Number(editForm.value.quantity) || 0;
+  const hasLedger =
+    Math.abs(Number(row.dividendAmount) || 0) > 0.005 ||
+    Math.abs(Number(row.realizedProfit) || 0) > 0.005 ||
+    row?.pureCost?.source === 'trades';
+  let clearLedger = false;
+  if (prevQuantity > 0 && nextQuantity === 0 && hasLedger) {
+    try {
+      await ElMessageBox.confirm(
+        `已将「${row.name}」持仓清零。是否同步清空本轮累计分红、卖出/做T盈亏及买卖流水，避免下次重新建仓时新旧账目混淆？`,
+        '清仓账目重置',
+        {
+          confirmButtonText: '同步清空',
+          cancelButtonText: '仅改股数为 0',
+          type: 'warning',
+          distinguishCancelAndClose: true,
+        },
+      );
+      clearLedger = true;
+    } catch {
+      clearLedger = false;
+    }
+  }
 
   // 走 PATCH 单条局部更新：只提交弹窗里能改的字段，后端只有 UPDATE、
   // 不含任何 DELETE，绝不可能波及别的持仓行（POST /api/portfolio 是全量覆盖语义）。
@@ -1345,12 +1547,14 @@ async function confirmEdit() {
     sector: normalizeSectorText(editForm.value.sector) || null,
     costPrice: Number(editForm.value.costPrice) || 0,
     quantity: Number(editForm.value.quantity) || 0,
-    realizedProfit: Number(editForm.value.realizedProfit) || 0,
-    dividendAmount: Number(editForm.value.dividendAmount) || 0,
     avgPe: String(editForm.value.avgPe || '').trim() || '-',
     eps: String(editForm.value.eps || '').trim() || '-',
     eps3y: String(editForm.value.eps3y || '').trim() || '-',
   };
+  if (clearLedger) {
+    payload.dividendAmount = 0;
+    payload.realizedProfit = 0;
+  }
   try {
     const resp = await fetch(`${PORTFOLIO_API}/${encodeURIComponent(row.code)}`, {
       method: 'PATCH',
@@ -1363,11 +1567,45 @@ async function confirmEdit() {
     }
     const saved = await resp.json();
     tableData.value[idx] = saved;
+    // 后端已回传 pureCost；万一老接口/异常场景没带，重新拉一次列表兜底，
+    // 保证副行与表底汇总条不会因为「整行替换后 pureCost 缺失」而消失。
+    if (!saved?.pureCost) {
+      await loadTableDataFromFile();
+    }
     refreshDerivedFields(false);
+    scheduleActualSubRows();
     editDialogVisible.value = false;
     ElMessage.success('修改成功');
+    if (clearLedger) {
+      await clearCostTrades(row.code);
+      await loadTableDataFromFile();
+      refreshDerivedFields(false);
+      scheduleActualSubRows();
+      ElMessage.success('已同步清空分红、卖出/做T盈亏与买卖流水');
+    }
+    // 该股已按流水核算且本次改了股数：旧流水与新持仓必然对不上，提醒去「核算」补录
+    const usesTrades = saved?.pureCost?.source === 'trades' || row?.pureCost?.source === 'trades';
+    if (usesTrades && prevQuantity !== Number(payload.quantity) && Number(payload.quantity) > 0) {
+      ElMessage.warning('持仓数量已变更，请点「核算」补录最新买卖流水，否则纯买价仍按旧流水核算');
+    }
   } catch (error) {
     ElMessage.error(`修改失败：${error.message || '请稍后重试'}`);
+  }
+}
+
+// 清仓「同步清空」：逐条删除该股买卖流水（复用既有接口，无新增后端）
+async function clearCostTrades(code) {
+  try {
+    const resp = await fetch(`${PORTFOLIO_API}/${encodeURIComponent(code)}/cost-trades`);
+    if (!resp.ok) return;
+    const data = await resp.json();
+    for (const trade of data?.trades || []) {
+      await fetch(`${PORTFOLIO_API}/${encodeURIComponent(code)}/cost-trades/${trade.id}`, {
+        method: 'DELETE',
+      });
+    }
+  } catch {
+    // 流水删除失败不阻塞主流程（持仓已保存）
   }
 }
 
@@ -1388,9 +1626,11 @@ async function deleteRow(row) {
 
 const getSummaries = ({ columns, data }) => {
   const sums = [];
-  const totalCost = data.reduce((sum, row) => sum + (Number(row.totalCost) || 0), 0);
-  const totalMarketValue = data.reduce((sum, row) => sum + (Number(row.marketValue) || 0), 0);
-  const totalProfit = data.reduce((sum, row) => sum + (Number(row.profitAmount) || 0), 0);
+  // 空仓行的残余字段不参与任何合计
+  const holdingRows = (data || []).filter(row => Number(row.quantity) > 0);
+  const totalCost = holdingRows.reduce((sum, row) => sum + (Number(row.totalCost) || 0), 0);
+  const totalMarketValue = holdingRows.reduce((sum, row) => sum + (Number(row.marketValue) || 0), 0);
+  const totalProfit = holdingRows.reduce((sum, row) => sum + (Number(row.profitAmount) || 0), 0);
   const totalProfitRatio = totalCost > 0 ? (totalProfit / totalCost) * 100 : 0;
 
   columns.forEach((column, index) => {
@@ -1458,24 +1698,25 @@ watch(appRefreshSignal, () => {
       <el-button type="danger" plain :loading="syncingFundFlow" @click="syncFundFlow">同步主力资金</el-button>
     </div>
 
-    <el-table ref="portfolioTableRef" class="portfolio-table" :data="tableData" border style="width: 100%" max-height="620" :cell-class-name="tableCellClassName" :row-class-name="tableRowClassName" show-summary :summary-method="getSummaries" size="small" @row-click="openDrawer">
+    <el-table ref="portfolioTableRef" class="portfolio-table" :data="displayData" border style="width: 100%" max-height="620" :cell-class-name="tableCellClassName" :row-class-name="tableRowClassName" show-summary :summary-method="getSummaries" size="small" @row-click="openDrawer" @sort-change="handleSortChange">
       <el-table-column type="index" label="序号" min-width="38" align="center" />
       <el-table-column prop="code" label="代码" min-width="62" align="center" />
       <el-table-column prop="name" label="名称" min-width="84" align="center">
         <template #default="scope">
           <span class="name-cell" @click="openAnalysisReport(scope.row.code)" title="点击查看财报透视"> {{ scope.row.name }}<span class="name-report-icon">📊</span> </span>
           <span v-if="fundSummary[scope.row.code]?.lhb" class="lhb-badge" :title="`近期龙虎榜 (${fundSummary[scope.row.code]?.lhbDate || '—'})`">🔥</span>
+          <span v-if="isEmptyRow(scope.row)" class="empty-position-tag">空仓</span>
         </template>
       </el-table-column>
-      <el-table-column prop="sector" label="行业" min-width="74" align="center" show-overflow-tooltip :formatter="sectorCellText" />
-      <el-table-column prop="costPrice" label="成本价" min-width="60" align="right" :formatter="formatCostPriceCell" />
-      <el-table-column prop="quantity" label="持仓量" min-width="58" align="right" />
-      <el-table-column prop="currentPrice" label="现价" min-width="56" align="right" :formatter="formatPriceCell" />
-      <el-table-column prop="totalCost" label="成本金额" min-width="84" align="right" :formatter="formatMoney2Cell" />
-      <el-table-column prop="marketValue" label="市值" min-width="80" align="right" :formatter="formatMoney2Cell" />
-      <el-table-column prop="profitAmount" label="盈亏额" min-width="78" align="right" :formatter="formatSignedMoneyCell" />
-      <el-table-column prop="profitRatio" label="盈亏%" min-width="60" align="right" :formatter="formatSignedPctCell" />
-      <el-table-column prop="positionRatio" label="仓位%" min-width="58" align="right" />
+      <el-table-column prop="sector" label="行业" min-width="96" align="center" show-overflow-tooltip :formatter="sectorCellText" />
+      <el-table-column prop="costPrice" label="成本价" min-width="76" align="right" sortable="custom" :formatter="formatCostPriceCell" />
+      <el-table-column prop="quantity" label="持仓量" min-width="58" align="right" sortable="custom" />
+      <el-table-column prop="currentPrice" label="现价" min-width="56" align="right" sortable="custom" :formatter="formatPriceCell" />
+      <el-table-column prop="totalCost" label="成本金额" min-width="96" align="right" sortable="custom" :formatter="formatMoney2Cell" />
+      <el-table-column prop="marketValue" label="市值" min-width="80" align="right" sortable="custom" :formatter="formatMoney2Cell" />
+      <el-table-column prop="profitAmount" label="盈亏额" width="120" align="right" sortable="custom" :formatter="formatSignedMoneyCell" />
+      <el-table-column prop="profitRatio" label="盈亏%" min-width="88" align="right" sortable="custom" :formatter="formatSignedPctCell" />
+      <el-table-column prop="positionRatio" label="仓位%" min-width="58" align="right" sortable="custom" :formatter="formatRatioCell" />
 
       <el-table-column label="5日主力" min-width="74" align="center">
         <template #default="scope">
@@ -1483,27 +1724,63 @@ watch(appRefreshSignal, () => {
         </template>
       </el-table-column>
 
-      <el-table-column prop="updatedAt" label="修改时间" min-width="76" align="center" sortable :sort-method="sortByUpdatedAt">
+      <el-table-column prop="updatedAt" label="修改时间" min-width="76" align="center" sortable="custom">
         <template #default="scope">
           <div class="updated-at-cell">
             <span class="updated-at-time">{{ formatUpdatedDate(scope.row.updatedAt) }}</span>
-            <span class="updated-at-clock">
-              {{ formatUpdatedClock(scope.row.updatedAt) }}
-              <span v-if="isToday(scope.row.updatedAt)" class="updated-at-badge">已核</span>
-            </span>
+            <span class="updated-at-clock">{{ formatUpdatedClock(scope.row.updatedAt) }}</span>
           </div>
         </template>
       </el-table-column>
 
-      <el-table-column label="操作" min-width="78" align="center">
+      <el-table-column label="操作" min-width="112" align="center">
         <template #default="scope">
           <div class="op-actions">
             <el-button link type="primary" @click.stop="openEditDialog(scope.row)">修改</el-button>
+            <el-button
+              link
+              type="primary"
+              title="真实收益核算（分红 / 买卖流水）"
+              @click.stop="openCostDrawer(scope.row)"
+              >核算</el-button
+            >
             <el-button link type="danger" @click.stop="deleteRow(scope.row)">删除</el-button>
           </div>
         </template>
       </el-table-column>
     </el-table>
+
+    <!-- 全仓纯买真实水位：与主表同宽的紧凑汇总条 -->
+    <div class="pure-watermark">
+      <span class="pw-title">全仓纯买真实水位</span>
+      <span class="pw-item">真实纯买总本 <b>{{ pureCostSummary.totalPureCost.toFixed(2) }}</b></span>
+      <span class="pw-item">当前总市值 <b>{{ pureCostSummary.totalMarketValue.toFixed(2) }}</b></span>
+      <span class="pw-item">
+        全仓现卖价差
+        <b :class="pureCostSummaryTone">
+          {{ formatSignedAmount2(pureCostSummary.totalHoldingPnl) }}
+          ({{ formatSignedAmount2(pureCostSummary.totalHoldingPnlPct) }}%)
+        </b>
+      </span>
+      <template v-if="pureCostSummary.pendingCount === 0">
+        <span class="pw-item">累计分红 <b>{{ pureCostSummary.sumDividend.toFixed(2) }}</b></span>
+        <span class="pw-item">历史卖出 <b>{{ formatSignedAmount2(pureCostSummary.sumSellPnl) }}</b></span>
+      </template>
+      <template v-else>
+        <span class="pw-item">已落袋合计 <b>{{ formatSignedAmount2(pureCostSummary.landedTotal) }}</b></span>
+        <span class="pw-warn" title="补录完成后自动精确拆分分红与卖出">
+          含 {{ pureCostSummary.pendingCount }} 只待补流水（按除息兜底）
+        </span>
+      </template>
+    </div>
+
+    <!-- 买卖流水补录抽屉 -->
+    <RealProfitDrawer
+      v-model="costDrawer.visible"
+      :code="costDrawer.code"
+      :name="costDrawer.name"
+      @updated="onCostTradesUpdated"
+    />
 
     <section class="allocation-card">
       <h3>仓位分类</h3>
@@ -1632,10 +1909,10 @@ watch(appRefreshSignal, () => {
         <el-input v-model.trim="addForm.code" placeholder="例如 600519 或 600519.SH" />
       </el-form-item>
       <el-form-item label="成本价">
-        <el-input-number v-model="addForm.costPrice" :min="0" :step="0.001" :precision="3" />
+        <el-input-number v-model="addForm.costPrice" :min="0" :step="0.001" :precision="3" :controls="false" />
       </el-form-item>
       <el-form-item label="持仓数量">
-        <el-input-number v-model="addForm.quantity" :min="100" :step="10" />
+        <el-input-number v-model="addForm.quantity" :min="100" :step="10" :controls="false" />
       </el-form-item>
     </el-form>
     <template #footer>
@@ -1656,31 +1933,12 @@ watch(appRefreshSignal, () => {
         <el-input v-model.trim="editForm.sector" placeholder="个股行业或自定义板块，留空即「未分类」" clearable />
       </el-form-item>
       <el-form-item label="成本价">
-        <el-input-number v-model="editForm.costPrice" :min="0" :step="0.001" :precision="3" />
+        <el-input-number v-model="editForm.costPrice" :min="0" :step="0.001" :precision="3" :controls="false" />
       </el-form-item>
-      <div class="dividend-zone">
-        <el-button size="small" :loading="dividendLoading" @click="doDividendPreview">🎁 按最新分红除权试算</el-button>
-        <div v-if="dividendError" class="dividend-error">{{ dividendError }}</div>
-        <div v-if="dividendPreview" class="dividend-card">
-          <div class="dividend-summary">最近分红：{{ dividendPreview.summary }}</div>
-          <div class="dividend-result">
-            <span
-              >除息后参考成本：<b class="dividend-new-cost">¥{{ Number(dividendPreview.new_cost).toFixed(3) }}</b></span
-            >
-            <el-button size="small" type="primary" plain @click="applyDividendCost">一键填入新成本</el-button>
-          </div>
-        </div>
-      </div>
       <el-form-item label="持仓数量">
-        <el-input-number v-model="editForm.quantity" :min="0" :step="10" />
+        <el-input-number v-model="editForm.quantity" :min="0" :step="10" :controls="false" />
       </el-form-item>
-      <el-form-item label="做T实现盈亏">
-        <el-input-number v-model="editForm.realizedProfit" :min="-99999999" :step="100" :precision="2" controls-position="right" />
-      </el-form-item>
-      <el-form-item label="分红收益">
-        <el-input-number v-model="editForm.dividendAmount" :min="-99999999" :step="100" :precision="2" controls-position="right" />
-      </el-form-item>
-      <div class="actual-hint">填同花顺的「实现盈亏 / 分红收益」（默认 0）。非 0 时主行下方出现「实际持仓还原」附属行：实际成本金额 = 成本金额 + 已落袋</div>
+
       <el-form-item label="平均pe">
         <el-input v-model.trim="editForm.avgPe" />
       </el-form-item>
@@ -2118,80 +2376,96 @@ watch(appRefreshSignal, () => {
   white-space: nowrap;
 }
 
-.updated-at-badge {
-  display: inline-block;
-  padding: 0 4px;
-  border-radius: 8px;
-  background: #dcfce7;
-  color: #16a34a;
-  font-size: 10px;
-  font-weight: 600;
-  line-height: 1.5;
-}
-
 /* ---- 分红除权试算 ---- */
-.dividend-zone {
-  margin: -4px 0 14px 110px;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 8px;
-}
-
-.dividend-error {
-  color: #d17057;
-  font-size: 0.82rem;
-}
-
-.dividend-card {
-  width: 100%;
-  padding: 10px 12px;
-  border: 1px solid #bfdbfe;
-  border-radius: 8px;
-  background: #eff6ff;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.dividend-summary {
-  color: #1e3a8a;
-  font-size: 0.86rem;
-  font-weight: 600;
-}
-
-.dividend-result {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  color: #334155;
-  font-size: 0.86rem;
-}
-
-.dividend-new-cost {
-  color: #059669;
-  font-variant-numeric: tabular-nums;
-  font-size: 0.95rem;
-}
-
 /* ---- 已落袋（做T/分红）附属行 ---- */
 .actual-hint {
-  margin: -4px 0 14px 110px;
+  margin: -4px 0 10px 110px;
   color: #7b8ca3;
   font-size: 0.78rem;
   line-height: 1.5;
 }
 
+/* 表底「全仓纯买真实水位」汇总条 */
+.pure-watermark {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 18px;
+  margin-top: -1px;
+  padding: 8px 14px;
+  border: 1px solid #e3ecf5;
+  border-top: none;
+  border-radius: 0 0 8px 8px;
+  background: #f6f9fc;
+  font-size: 0.78rem;
+  color: #64748b;
+}
+
+.pure-watermark .pw-title {
+  font-weight: 700;
+  color: #33475b;
+  padding-right: 6px;
+  border-right: 1px solid #dbe4ee;
+}
+
+.pure-watermark .pw-item b {
+  color: #1f3d5c;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  margin-left: 2px;
+}
+
+.pure-watermark .pw-item b.is-up {
+  color: #e34d4d;
+}
+
+.pure-watermark .pw-item b.is-down {
+  color: #16a34a;
+}
+
+.pure-watermark .pw-warn {
+  padding: 0 6px;
+  border-radius: 8px;
+  border: 1px solid #fed7aa;
+  background: #fff7ed;
+  color: #c2410c;
+  font-size: 0.72rem;
+  line-height: 18px;
+  cursor: help;
+}
+
+/* 场景 4（既卖出又分红）弹窗提醒 */
+.scenario4-warn {
+  margin: -4px 0 14px 110px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid #fed7aa;
+  background: #fff7ed;
+  color: #b45309;
+  font-size: 0.76rem;
+  line-height: 1.4;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  justify-content: space-between;
+}
+
+.scenario4-text {
+  flex: 1;
+  min-width: 0;
+}
+
+
 /* 紧凑小字 + 与主行同色系浅底 + 顶部极细虚线，视觉上与主行融为一体 */
 :deep(.portfolio-table .actual-sub-row td.el-table__cell) {
-  padding: 1px 0;
+  /* 上下 7px、左右 12px：与 Element Plus 原生 .cell 的 12px 对齐，文字不贴边 */
+  padding: 7px 12px;
   background-color: #f7fbfe !important;
   border-top: 1px dashed #c9dcee;
   border-bottom: 1px solid #eef4fa;
   color: #5b7290;
   font-size: 12px;
-  line-height: 1.25;
+  line-height: 1.4;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   overflow: hidden;
@@ -2218,6 +2492,7 @@ watch(appRefreshSignal, () => {
 
 :deep(.portfolio-table .actual-sub-row td.c-right) {
   text-align: right;
+  white-space: nowrap;
 }
 
 :deep(.portfolio-table .actual-sub-row td.c-center) {
@@ -2231,7 +2506,12 @@ watch(appRefreshSignal, () => {
 :deep(.portfolio-table .actual-sub-row .subrow-line) {
   display: block;
   white-space: nowrap;
-  line-height: 1.35;
+  line-height: 1.4;
+}
+
+/* 两行内容之间留 3px 呼吸感 */
+:deep(.portfolio-table .actual-sub-row .subrow-line + .subrow-line) {
+  margin-top: 3px;
 }
 
 :deep(.portfolio-table .actual-sub-row .is-strong) {
@@ -2247,5 +2527,98 @@ watch(appRefreshSignal, () => {
 :deep(.portfolio-table .actual-sub-row .is-down) {
   color: #16a34a;
   font-weight: 700;
+}
+
+/* ---- 纯买价副行：来源标签与上行灰字（DOM 托管行需要 :deep 才能命中）---- */
+:deep(.portfolio-table .actual-sub-row .pure-caption) {
+  color: #64748b;
+  font-weight: 600;
+}
+
+:deep(.portfolio-table .actual-sub-row .pure-tag) {
+  display: inline-block;
+  margin-left: 5px;
+  padding: 0 5px;
+  border-radius: 8px;
+  font-size: 10px;
+  line-height: 16px;
+  font-weight: 600;
+  white-space: nowrap;
+  vertical-align: 1px;
+}
+
+:deep(.portfolio-table .actual-sub-row .pure-tag--formula) {
+  background: #eef2f7;
+  color: #5b6b7c;
+  border: 1px solid #dbe4ee;
+}
+
+:deep(.portfolio-table .actual-sub-row .pure-tag--trades) {
+  background: #dcfce7;
+  color: #15803d;
+  border: 1px solid #bbf7d0;
+}
+
+:deep(.portfolio-table .actual-sub-row .pure-tag--warn) {
+  background: #fff7ed;
+  color: #c2410c;
+  border: 1px solid #fdba74;
+  font-size: 10px;
+  line-height: 15px;
+  padding: 0 4px;
+  margin-left: 0;
+}
+
+:deep(.portfolio-table .actual-sub-row .pure-tag--pending) {
+  background: #fff7ed;
+  color: #c2410c;
+  border: 1px solid #fed7aa;
+}
+
+:deep(.portfolio-table .actual-sub-row .pure-tag.is-clickable) {
+  cursor: pointer;
+}
+
+:deep(.portfolio-table .actual-sub-row .pure-tag.is-clickable:hover) {
+  filter: brightness(0.95);
+  text-decoration: underline;
+}
+
+:deep(.portfolio-table .actual-sub-row .subrow-mini) {
+  font-size: 10px;
+  color: #94a3b8;
+  line-height: 1.35;
+}
+
+/* ---- 空仓沉底：灰显 + 首条空仓虚线分区 ---- */
+:deep(.portfolio-table .is-empty-position td.el-table__cell) {
+  background: #fbfcfd !important;
+}
+
+:deep(.portfolio-table .is-empty-position td.el-table__cell .cell) {
+  opacity: 0.65;
+  transition: opacity 0.15s ease;
+}
+
+:deep(.portfolio-table .is-empty-position:hover td.el-table__cell .cell) {
+  opacity: 1;
+}
+
+:deep(.portfolio-table .is-empty-position.is-first-empty-position td.el-table__cell) {
+  border-top: 2px dashed #dcdfe6 !important;
+}
+
+.empty-position-tag {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 0 4px;
+  border-radius: 7px;
+  border: 1px solid #e2e8f0;
+  background: #eef2f6;
+  color: #94a3b8;
+  font-size: 10px;
+  line-height: 15px;
+  font-weight: 600;
+  vertical-align: 1px;
 }
 </style>

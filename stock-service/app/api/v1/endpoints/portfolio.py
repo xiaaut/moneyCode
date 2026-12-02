@@ -27,13 +27,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.adapters.free_client import free_client
 from app.adapters.ths_client import ThsUnavailableError, ths_client
 from app.db.session import get_db
-from app.models import Position, TradeHistory, WatchlistItem
+from app.models import Position, PositionCostTrade, TradeHistory, WatchlistItem
 from app.schemas.common import OkResponse, fmt_num, fmt_pct, num_or_dash, parse_number
 from app.services import onboarding
+from app.services.cost_trade_import import parse_broker_text
 from app.services.position_metrics import recalc_position_ratios
+from app.services.pure_cost import build_pure_cost, build_pure_cost_map
 from app.utils.industry import clean_industry_or_none
 from app.schemas.portfolio import (
     ClosedPositionCreate,
+    CostTradeImportIn,
+    CostTradeIn,
+    CostTradeOut,
+    CostTradePatch,
     PositionIn,
     PositionOut,
     PositionPatch,
@@ -269,7 +275,14 @@ async def list_positions(db: AsyncSession = Depends(get_db)) -> list[PositionOut
     total_market_value = sum(
         round(float(row.current_price or 0) * int(row.shares or 0), 2) for row in rows
     )
-    return [_position_to_out(row, total_market_value) for row in rows]
+    # 纯买价：一次查流水批量核算，作为只读附加字段挂在每行（旧前端忽略即可）
+    pure_map = await build_pure_cost_map(db, list(rows))
+    result: list[PositionOut] = []
+    for row in rows:
+        item = _position_to_out(row, total_market_value)
+        item.pure_cost = pure_map.get(row.code)
+        result.append(item)
+    return result
 
 
 @router.post("/portfolio", response_model=OkResponse, summary="整数组覆盖持仓")
@@ -470,7 +483,13 @@ async def patch_position(
     )
     await db.commit()
     await db.refresh(position)
-    return _position_to_out(position, total)
+
+    # 与 GET /api/portfolio 保持同一结构：单条更新也要回传最新 pureCost，
+    # 否则前端用响应体整行替换后会丢掉副行（历史 Bug：改完成本/股数副行消失）。
+    out = _position_to_out(position, total)
+    trades = await _cost_trades_of(db, pure)
+    out.pure_cost = build_pure_cost(position, trades)
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -879,3 +898,161 @@ async def replace_closed_positions(
         await db.execute(pg_insert(TradeHistory.__table__).values(auto))
     await db.commit()
     return OkResponse(message=f"已保存 {len(values)} 条清仓记录")
+
+
+# --------------------------------------------------------------------------- #
+# 纯买价：买卖流水（position_cost_trades）
+#   仅服务「持仓纯买价预览」页；旧 Positions.vue 不调用，接口与数据均向后兼容。
+# --------------------------------------------------------------------------- #
+_COST_DIRECTIONS = {"BUY", "SELL"}
+
+
+def _cost_trade_out(row: PositionCostTrade) -> CostTradeOut:
+    return CostTradeOut(
+        id=row.id,
+        code=row.code,
+        trade_date=row.trade_date,
+        direction=row.direction,
+        price=round(float(row.price or 0), 4),
+        quantity=int(row.quantity or 0),
+        fee=round(float(row.fee or 0), 2),
+    )
+
+
+async def _require_position(db: AsyncSession, code: str) -> Position:
+    position = await db.scalar(select(Position).where(Position.code == code))
+    if position is None:
+        raise HTTPException(status_code=404, detail=f"持仓 {code} 不存在")
+    return position
+
+
+async def _cost_trades_of(db: AsyncSession, code: str) -> list[PositionCostTrade]:
+    return list(
+        (
+            await db.scalars(
+                select(PositionCostTrade)
+                .where(PositionCostTrade.code == code)
+                .order_by(PositionCostTrade.trade_date, PositionCostTrade.id)
+            )
+        ).all()
+    )
+
+
+async def _cost_payload(db: AsyncSession, code: str) -> dict[str, Any]:
+    position = await _require_position(db, code)
+    rows = await _cost_trades_of(db, code)
+    return {
+        "code": code,
+        "name": position.name,
+        "trades": [_cost_trade_out(r).model_dump(by_alias=True) for r in rows],
+        "pureCost": build_pure_cost(position, rows),
+    }
+
+
+@router.get("/portfolio/{code}/cost-trades", summary="买卖流水 + 实时纯买价核算")
+async def list_cost_trades(code: str, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    return await _cost_payload(db, code)
+
+
+@router.post("/portfolio/{code}/cost-trades", summary="新增买卖流水")
+async def create_cost_trade(
+    code: str, payload: CostTradeIn, db: AsyncSession = Depends(get_db)
+) -> dict[str, Any]:
+    await _require_position(db, code)
+    direction = payload.direction.upper()
+    if direction not in _COST_DIRECTIONS:
+        raise HTTPException(status_code=400, detail="direction 只能是 BUY 或 SELL")
+    if payload.price <= 0 or payload.quantity <= 0:
+        raise HTTPException(status_code=400, detail="成交价与股数必须大于 0")
+    row = PositionCostTrade(
+        code=code,
+        trade_date=payload.trade_date,
+        direction=direction,
+        price=Decimal(str(payload.price)),
+        quantity=int(payload.quantity),
+        fee=Decimal(str(payload.fee or 0)),
+    )
+    db.add(row)
+    await db.commit()
+    return await _cost_payload(db, code)
+
+
+@router.patch("/portfolio/{code}/cost-trades/{trade_id}", summary="编辑买卖流水")
+async def update_cost_trade(
+    code: str, trade_id: int, payload: CostTradePatch, db: AsyncSession = Depends(get_db)
+) -> dict[str, Any]:
+    row = await db.scalar(
+        select(PositionCostTrade).where(
+            PositionCostTrade.id == trade_id, PositionCostTrade.code == code
+        )
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail="流水不存在")
+    data = payload.model_dump(exclude_unset=True)
+    if "direction" in data and data["direction"]:
+        direction = str(data["direction"]).upper()
+        if direction not in _COST_DIRECTIONS:
+            raise HTTPException(status_code=400, detail="direction 只能是 BUY 或 SELL")
+        row.direction = direction
+    if data.get("trade_date"):
+        row.trade_date = data["trade_date"]
+    if data.get("price") is not None:
+        if data["price"] <= 0:
+            raise HTTPException(status_code=400, detail="成交价必须大于 0")
+        row.price = Decimal(str(data["price"]))
+    if data.get("quantity") is not None:
+        if data["quantity"] <= 0:
+            raise HTTPException(status_code=400, detail="股数必须大于 0")
+        row.quantity = int(data["quantity"])
+    if data.get("fee") is not None:
+        row.fee = Decimal(str(data["fee"]))
+    await db.commit()
+    return await _cost_payload(db, code)
+
+
+@router.delete("/portfolio/{code}/cost-trades/{trade_id}", summary="删除买卖流水")
+async def delete_cost_trade(
+    code: str, trade_id: int, db: AsyncSession = Depends(get_db)
+) -> dict[str, Any]:
+    row = await db.scalar(
+        select(PositionCostTrade).where(
+            PositionCostTrade.id == trade_id, PositionCostTrade.code == code
+        )
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail="流水不存在")
+    await db.delete(row)
+    await db.commit()
+    return await _cost_payload(db, code)
+
+
+@router.post("/portfolio/{code}/cost-trades/import", summary="粘贴交割单批量导入")
+async def import_cost_trades(
+    code: str,
+    payload: CostTradeImportIn,
+    dry_run: bool = Query(False, description="只解析预览，不写库"),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """解析 CSV/TSV 交割单文本：只导 BUY/SELL，分红/税/利息等行自动忽略。"""
+    await _require_position(db, code)
+    rows, skipped = parse_broker_text(payload.text)
+    if dry_run:
+        return {"imported": 0, "skipped": skipped, "parsed": rows, "dryRun": True}
+    for item in rows:
+        db.add(
+            PositionCostTrade(
+                code=code,
+                trade_date=date.fromisoformat(item["tradeDate"]),
+                direction=item["direction"],
+                price=Decimal(str(item["price"])),
+                quantity=int(item["quantity"]),
+                fee=Decimal(str(item.get("fee") or 0)),
+            )
+        )
+    if rows:
+        await db.commit()
+    result = await _cost_payload(db, code)
+    result["imported"] = len(rows)
+    result["skipped"] = skipped
+    result["parsed"] = rows
+    return result

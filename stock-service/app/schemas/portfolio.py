@@ -15,6 +15,27 @@ from app.schemas.common import CamelModel, parse_number
 DASH = "-"
 
 
+class PureCostOut(CamelModel):
+    """GET /api/portfolio 每行新增的只读附加对象（旧前端无感知）。"""
+
+    scenario: int
+    source: str            # formula / trades / pending
+    show_sub_row: bool
+    is_fallback: bool
+    pure_cost_price: float
+    pure_cost_amount: float
+    current_quantity: int
+    trade_balance_qty: int | None = None
+    qty_mismatch: bool = False
+    holding_pnl: float
+    holding_pnl_pct: float
+    sell_pnl: float
+    dividend_amount: float
+    realized_pnl: float
+    total_pnl: float
+
+
+
 class PositionOut(CamelModel):
     """GET /api/portfolio 单行结构（前端直接喂给 el-table）。"""
 
@@ -49,6 +70,9 @@ class PositionOut(CamelModel):
 
     # 最近修改时间（ISO 8601），仅在用户主动新增/修改持仓时更新
     updated_at: str | None = None
+
+    # 纯买价核算（只读派生，旧前端忽略该字段；新增不影响任何原有字段）
+    pure_cost: PureCostOut | None = None
 
 
 class PositionIn(CamelModel):
@@ -239,3 +263,33 @@ __all__ = [
     "TradeHistoryIn",
     "ClosedPositionCreate",
 ]
+
+
+class CostTradeIn(CamelModel):
+    trade_date: date
+    direction: str
+    price: float
+    quantity: int
+    fee: float = 0.0
+
+
+class CostTradePatch(CamelModel):
+    trade_date: date | None = None
+    direction: str | None = None
+    price: float | None = None
+    quantity: int | None = None
+    fee: float | None = None
+
+
+class CostTradeOut(CamelModel):
+    id: int
+    code: str
+    trade_date: date
+    direction: str
+    price: float
+    quantity: int
+    fee: float
+
+
+class CostTradeImportIn(CamelModel):
+    text: str

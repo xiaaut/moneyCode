@@ -12,6 +12,10 @@ python db_sync.py status
 
 python db_sync.py push-to-nas
 
+# 2.1 如果是从 NAS 更新到 Mac，执行下面的命令
+
+python db_sync.py pull-from-nas
+
 # 3. 手动查看/启动/停止 Mac 本地 PostgreSQL 服务
 
 ./pg_local.sh status

@@ -1539,3 +1539,567 @@ function sliceFill(item, type) {
 | `npm run build` | 通过（vue-tsc + vite，1.82s） |
 
 改动文件：`stock-web/src/components/Positions.vue`（覆盖）、`PROGRESS.md`；`App.vue` 已回到原状。未执行 `git commit`。
+
+## 24. 移除「修改时间」列的「已核」徽标（2026-11-28）
+
+### 24.1 背景
+
+「已核」不是后端字段，而是前端 `isToday(row.updatedAt)` 的纯界面判断（`new Date(iso)` 与浏览器本地「今天」比年月日），
+粒度是自然日 —— 任何一次 PATCH / 新增改单刷新 `updated_at` 后当天都会亮起，午夜自动熄灭。
+用户验收后确认不需要该提示，改回纯时间展示。
+
+### 24.2 改动（`stock-web/src/components/Positions.vue`）
+
+| 删除项 | 原位置 | 说明 |
+|---|---|---|
+| `<span v-if="isToday(scope.row.updatedAt)" class="updated-at-badge">已核</span>` | 模板 ~L1492 | 只删徽标；`updated-at-clock` 内联为一行，日期/时间仍分两行展示 |
+| `function isToday(iso)` | ~L592-598 | 全文件唯一调用点已移除，函数一并删除（无死代码） |
+| `.updated-at-badge { … }` | ~L2121-2130 | 样式块删除 |
+
+**保持不变**：列定义 `prop="updatedAt" label="修改时间" sortable :sort-method="sortByUpdatedAt"`、
+`formatUpdatedAt / formatUpdatedDate / formatUpdatedClock`、`.updated-at-cell / .updated-at-time / .updated-at-clock` 排版。
+
+全文件 `isToday` / `updated-at-badge` / `已核` 引用数 = **0**。
+
+### 24.3 验收（3017 临时端口 + 无头 Chrome）
+
+| 断言 | 结果 |
+|---|---|
+| 页面 `.updated-at-badge` 节点数 | **0** |
+| 510300 单元格文本 | `2026-11-28 01:25`（日期 + 时间仍在，无徽标） |
+| 512690 单元格文本 | `2026-11-19 15:25` |
+| 列排序 | 表头排序箭头仍在，点击后按时间升序重排（首行 002607 `2026-01-01 00:00`） |
+| 行数 / 控制台异常 | 25 行 / 无 |
+| `npm run build` | 通过（vue-tsc + vite，2.01s） |
+
+未触及后端接口与数据库（`updated_at` 字段与写入逻辑完全不变，只是不再在前端展示徽标）。
+
+## 25. 持仓副行「纯买价还原 + 三账分家」（隔离预览，2026-11-29）
+
+### 25.1 只读摸底
+
+| 项 | 结论 |
+|---|---|
+| 摊薄成本 | `positions.cost_price`（NUMERIC(14,4)）× `shares` = 摊薄成本额 |
+| 已落袋 | `positions.realized_profit`（做T/卖出已实现）、`positions.dividend_amount`（累计分红） |
+| 总盈亏 | `positions.profit_amount` = `market_value - 摊薄成本额` |
+| 既有流水表 | `trade_history`（已清仓归档）、`grid_trade_records`（网格），**均不复用** → 新建 `position_cost_trades` |
+| 四场景样本 | 场景1 ×21、场景2 `601888 中国中免`(分红340)、场景3 `512690`(-162.82)/`510300`(-182.27)、场景4 `600329 达仁堂`(卖出2526.51+分红1821) |
+
+### 25.2 数据库
+
+`migrate_cost_trades.py`（幂等）新建：
+
+```sql
+CREATE TABLE position_cost_trades (
+  id BIGSERIAL PRIMARY KEY,
+  code VARCHAR(16) NOT NULL,          -- ix_position_cost_trades_code
+  trade_date DATE NOT NULL,
+  direction VARCHAR(4) NOT NULL,      -- BUY / SELL
+  price NUMERIC(14,4) NOT NULL,
+  quantity INTEGER NOT NULL,
+  fee NUMERIC(18,2) NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- 复合索引 (code, trade_date, id)
+```
+
+不记分红流水（分红仍用 `positions.dividend_amount`），**不修改 positions 表结构**。
+
+### 25.3 核算口径（`app/services/pure_cost.py`）
+
+| 场景 | 条件 | 纯买成本 | source |
+|---|---|---|---|
+| 1 | 卖出=0 且 分红=0 | 摊薄成本额 | formula（`showSubRow=false`） |
+| 2 | 卖出=0 且 分红>0 | 摊薄成本额 + 分红 | formula |
+| 3 | 卖出≠0 且 分红=0 | 摊薄成本额 + 卖出盈亏 | formula |
+| 4 | 两者都有 + 有流水 | 移动平均价 × 当前股数 | trades |
+| 4 | 两者都有 + 无流水 | 摊薄成本额 + 卖出盈亏（**除息兜底**） | pending（`isFallback=true`） |
+
+移动平均：按 `(trade_date, id)` 升序，BUY 时 `avg = (avg*qty + price*q + fee) / (qty+q)`；SELL 只减股数不改均价，归零则重置。
+另返回 `tradeBalanceQty` / `qtyMismatch` 供前端提示。
+
+三账（非兜底态恒等式，实测 24/24 行通过）：
+
+```
+holdingPnl  = marketValue - pureCostAmount
+holdingPnlPct = holdingPnl / pureCostAmount * 100
+sellPnl     = totalPnl - dividendAmount - holdingPnl
+=> dividendAmount + sellPnl + holdingPnl === totalPnl
+```
+
+兜底态不重复扣分红：`sellPnl = realizedPnl`，前端标「待补流水 / 暂未拆分」。
+
+### 25.4 接口（全部新增，旧接口零改动）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/portfolio/{code}/cost-trades` | 流水列表（日期升序）+ 实时 `pureCost` |
+| POST | `/api/portfolio/{code}/cost-trades` | 新增单条 |
+| PATCH | `/api/portfolio/{code}/cost-trades/{id}` | 编辑单条 |
+| DELETE | `/api/portfolio/{code}/cost-trades/{id}` | 删除单条 |
+| POST | `/api/portfolio/{code}/cost-trades/import` | 交割单批量导入；`?dry_run=true` 只解析预览 |
+
+`GET /api/portfolio` 每行**新增只读 `pureCost` 对象**（`PositionOut.pure_cost`），原有 20 个字段一个未动；
+旧 `Positions.vue` 不读该字段，行为与展示 100% 不变（实测 `pureTags=0`、副行仍是「↳ 实际持仓还原」）。
+
+交割单解析（`app/services/cost_trade_import.py`）：自动识别表头（日期/业务名称/成交价/数量/手续费）、CSV/TSV/多空格分隔；
+只留 BUY/SELL，分红、红利税、利息、转账等行计入 `skipped`。
+
+### 25.5 前端（隔离预览，`Positions.vue` 零改动）
+
+- 新文件 `PositionsCostPreview.vue`（复制原页）+ `CostTradesDrawer.vue`（流水抽屉，仅预览页引用）；
+- `App.vue` 加临时路由 `/positions-cost-preview` + 左栏末尾「持仓纯买价预览」，**5 处改动均带 `[PURE-COST-PREVIEW]` 标记**，删标记行即可回滚；
+- 副行改为：行业列 `↳ 纯买价还原` + 来源标签（公式推导灰蓝 / 流水核算绿 / 待补流水橙，后两者可点开抽屉）、
+  成本价 `纯买 XX.XXX`（tooltip：不含分红和做T盈亏的纯买价基准 / 兜底态提示除息口径）、成本金额 `纯本 X,XXX.XX`、
+  盈亏额两行（灰字分红/卖出非零项 + 粗体红绿「现卖价差」）、盈亏% `价差 ±XX.XX%`；
+- 抽屉：顶部纯买均价 / 流水结余股数 / 当前持仓（不一致橙色告警）、单条增删改、交割单粘贴解析预览导入、保存后自动刷新主表；
+- 列宽为容纳文案微调（行业 86 / 成本价 76 / 成本金额 96 / 盈亏额 150 / 盈亏% 74），仅预览页。
+
+### 25.6 验收（1720×1300 无头 Chrome）
+
+| 断言 | 结果 |
+|---|---|
+| `Positions.vue` MD5 | `c44ce02630b9dcdd9b064bd89d4c6e5b`（改动前后一致） |
+| 正式页 `/` | 25 行 / 4 条副行，仍为「↳ 实际持仓还原 / 已落袋…当前获利」，`.pure-tag` 数量 **0** |
+| 预览页场景1 | `000423` 等 21 只**无副行** |
+| 预览页场景2 | `601888`：纯买 59.206 / 纯本 23,682.40 / 分红 340.00 / 现卖价差 -3,870.40 / 价差 -16.34% / 公式推导 |
+| 预览页场景3 | `512690`：纯买 0.486 / 纯本 9,865.38 / 卖出 -162.82 / -10.08%；`510300`：卖出 -182.27 / -7.22% |
+| 预览页场景4 | `600329`：待补流水（橙色可点）/ 纯买 27.653 / 纯本 5,530.51 / 暂未拆分 / +2,007.49 / +36.30% |
+| 抽屉导入 | 粘贴 4 行交割单 → 解析 2 条、忽略 1 行（红利）→ 导入后面板变「流水核算 / 纯买 32.005 / 纯本 6,401.00 / 分红 1,821.00 \| 卖出 +1,576.00 / 现卖价差 +1,137.00」 |
+| 三账恒等 | 非兜底 24 行全部 `分红+卖出+价差 == 总盈亏`（误差 0） |
+| 删除流水 | 回退 pending，结余 0 与持仓 200 差 -200 → 橙色告警正确 |
+| 测试数据清理 | `position_cost_trades` **0 行**、`positions` **25 行**（未变） |
+| `npm run build` | 通过 |
+
+回滚：删 `PositionsCostPreview.vue` / `CostTradesDrawer.vue` + `App.vue` 5 处 `[PURE-COST-PREVIEW]` 标记段；
+后端表与接口为纯增量，可保留（不影响旧页）。
+
+## 26. 纯买价预览：布局/交互打磨 + 交割单费用解析增强（2026-11-30）
+
+### 26.1 副行（`PositionsCostPreview.vue`）
+
+| 项 | 改动 |
+|---|---|
+| 数字格式 | 新增 `formatAmount2/formatSignedAmount2`（纯 `toFixed(2)`），**去掉千分位**，与主行 `formatMoney2Cell` 完全一致（`5530.51` / `+2007.49`） |
+| 盈亏% 对齐 | 复核 `getComputedStyle` → `text-align: right`、主副行右边界同为 1348px；列宽 74 → **88px** 消除内容溢出造成的视觉左偏 |
+| 盈亏额防换行 | `min-width` 150 → **160px**；`.subrow-line` 已 `white-space: nowrap`，实测 `分红 1821.00 \| 卖出 +1577.70` 单行不折 |
+| 兜底态前缀 | `source==='pending'`（= `isFallback`）时显示 **`除息` / `除息本`**，tooltip 同步改为「除息口径成本额…」；`formula`/`trades` 仍为 `纯买` / `纯本` |
+
+### 26.2 抽屉（`CostTradesDrawer.vue`）
+
+| 项 | 改动 |
+|---|---|
+| 输入截断 | 宽度 600 → **640px**；价格/股数/手续费三个 `el-input-number` 全部 `:controls="false"` + `placeholder`，宽度 104/104/90，实测 `1234.567`、`123456`、`12345.67` 均 `scrollWidth === clientWidth`（无截断） |
+| 按钮文案 | 未解析时显示 **「确认导入」**（禁用），`preview.length > 0` 才显示 `导入 N 条`，消除「导入 条」空文案 |
+| 汇总标签 | 兜底态显示 **「除息兜底均价」**，有流水时显示「纯买均价」 |
+| 清空流水 | 明细表上方新增「清空流水」（`v-if="trades.length"`），确认后逐条调既有 DELETE 接口（**未新增后端接口**），完成后自动刷新并回退兜底态 |
+
+### 26.3 交割单解析（`app/services/cost_trade_import.py`）
+
+- 费用列从「单列手续费」升级为**多列求和**：`手续费 / 佣金 / 印花税 / 过户费 / 其他费 / 交易费用 / 规费 / 费用` 命中即累加；
+- 「佣金」与「净佣金」同时存在时只取佣金，避免重复计入；
+- 实测：`佣金5.00 + 印花税0 + 过户费0.40 → fee 5.40`；`佣金5.00 + 印花税2.80 + 过户费0.40 → 8.20`；单列「手续费 5.00」回归正常；佣金+净佣金 → 仍为 5.00。
+
+### 26.4 验收（1720×1300 无头 Chrome）
+
+| 断言 | 结果 |
+|---|---|
+| `Positions.vue` MD5 | `c44ce02630b9dcdd9b064bd89d4c6e5b`（未变） |
+| 副行（兜底） | `↳ 纯买价还原 / 待补流水`、`除息 27.653`、`除息本 5530.51`、`暂未拆分 + 现卖价差 +2007.49`、`价差 +36.30%`（right）、无私毫千分位 |
+| 副行（有流水） | `纯买 32.014`、`纯本 6402.70`、`分红 1821.00 \| 卖出 +1577.70` 单行不折、`价差 +17.73%` |
+| 抽屉 | 宽 640；3 个输入框步进按钮数 **0**、无截断；标签「除息兜底均价 ↔ 纯买均价」随状态切换 |
+| 导入按钮 | 未解析 `确认导入(禁用)` → 解析后 `导入 2 条` |
+| 清空流水 | 有流水时可见，确认后 2 → 0 条、按钮消失、标签回「除息兜底均价」 |
+| 测试数据 | `position_cost_trades` 0 行、`positions` 25 行（未变） |
+| `npm run build` | 通过（1.58s） |
+
+## 27. 纯买价正式转正 + 预览痕迹清理（2026-11-30）
+
+### 27.1 转正与清理
+
+| 操作 | 结果 |
+|---|---|
+| `PositionsCostPreview.vue` 覆盖 `Positions.vue` | 全量替换（含「买卖流水抽屉」引用），并顺手清掉两处「预览专用」过时注释 |
+| 删除 `PositionsCostPreview.vue` | 已移除，`components/` 下仅 `Positions.vue` |
+| 保留 `CostTradesDrawer.vue` | 正式页 `<CostTradesDrawer v-model="costDrawer.visible" …>` 正常引用 |
+| 保留后端 | `position_cost_trades` 表、`pure_cost.py`、`cost_trade_import.py`、5 个流水接口、`GET /api/portfolio` 的 `pureCost` 全部保留，**未改表结构与已上线接口** |
+| `App.vue` 清理 | 移除 `[PURE-COST-PREVIEW]` 全部 5 处 + `PriceTag` 图标 + 组件 import + `/positions-cost-preview` 的 pathname 判断与 `history.replaceState` |
+| `git diff stock-web/src/App.vue` | **0 行**（与 HEAD 完全一致） |
+| 全项目残留扫描 | `PositionsCostPreview｜positions-cost-preview｜positionsCostPreview｜PURE-COST-PREVIEW` → **0 命中**（stock-web + stock-service，排除 node_modules/dist） |
+
+### 27.2 冒烟（3017 临时端口 + 无头 Chrome，访问 `/`）
+
+| 断言 | 结果 |
+|---|---|
+| 左栏末尾 | 观察列表 / 分析报告 / 已清仓（**无「持仓纯买价预览」**） |
+| 主表 / 副行数量 | 25 行 / **4 条副行**（场景 1 无副行） |
+| 达仁堂 600329 | `↳ 纯买价还原 / 待补流水`、`除息 27.653`、`除息本 5530.51`、`暂未拆分 / 现卖价差 +2007.49` |
+| 酒ETF 512690 | `公式推导`、`纯买 0.486`、`纯本 9865.38`、`卖出 -162.82 / 现卖价差 -994.28` |
+| 沪深300ETF 510300 | `公式推导`、`纯买 4.486`、`纯本 15700.73`、`卖出 -182.27 / -1133.73` |
+| 中国中免 601888 | `公式推导`、`纯买 59.206`、`分红 340.00 / -3870.40` |
+| 东阿阿胶 000423 | 无副行（场景 1） |
+| 点击「待补流水」 | 抽屉打开：`买卖流水 · 达仁堂`、宽 **640px**、标签「除息兜底均价」 |
+| 控制台 | 无 error / 无未捕获异常 |
+| `npm run build` | 通过（1.18s） |
+| 数据 | `position_cost_trades` 0 行、`positions` 25 行（未变） |
+
+改动文件：`stock-web/src/components/Positions.vue`（覆盖）、`PROGRESS.md`；新增 `CostTradesDrawer.vue` 与后端 3 个新文件、4 个后端文件改动均保留。`App.vue` 已回到原状。
+
+## 28. 持仓弹窗文案与交互对齐纯买价口径（2026-11-30）
+
+### 28.1 改动（仅 `Positions.vue`，未动后端接口与数据库）
+
+| 项 | 改动 |
+|---|---|
+| 过期说明 | `.actual-hint` 改为：「填同花顺的「实现盈亏 / 分红收益」（默认 0）。仅一项非 0 时自动按公式推导纯买价；两项均非 0 时需在主表「买卖流水」中补录核算（未录前按除息口径兜底）。」 |
+| 场景 4 提醒 | 新增计算属性 `editScenario4 = realizedProfit !== 0 && dividendAmount > 0`，命中时在弹窗内显示橙色 `.scenario4-warn`：「当前为场景 4（既卖出又分红），若修改了持仓数量或成本，保存后请记得在「买卖流水」中同步补录交易。」 |
+| 分红试算 | 核查 `applyDividendCost()`：**只回填 `costPrice`，不动 `dividendAmount`**（除息试算与分红台账是两套口径）。按新模型若两者同时生效会二次低估纯买价 → 保留按钮但在其下加 `.dividend-note`：「试算只改「成本价」，不会自动累加「分红收益」；若成本价已直接抄录同花顺除权后数值，请勿重复试算。」 |
+| 字段文案 | 标签「做T实现盈亏」→「**卖出/做T盈亏**」（仅展示层，字段仍是 `realizedProfit`） |
+| 数字框 | 成本价 / 持仓数量 / 卖出·做T盈亏 / 分红收益 四个 `el-input-number` 统一 `:controls="false"`（去掉步进按钮，移除 `controls-position`）；「新增股票」弹窗的成本价/持仓数量同步处理，保持两处风格一致 |
+
+### 28.2 验收（3017 临时端口 + 无头 Chrome）
+
+| 断言 | 600329（场景 4） | 000423（场景 1） |
+|---|---|---|
+| 标签文案 | 卖出/做T盈亏 ✅ | 卖出/做T盈亏 ✅ |
+| 新说明文案 | 完整显示 ✅ | 完整显示 ✅ |
+| 橙色场景 4 提醒 | **显示** ✅ | 不显示 ✅ |
+| 分红试算口径小字 | 显示 ✅ | 显示 ✅ |
+| 四个数字框步进按钮数 | 0 / 0 / 0 / 0 ✅ | 同左 |
+| 弹窗宽度 / 控制台 | 420px / 无报错 | 420px / 无报错 |
+
+`npm run build` 通过（1.36s）；未执行 `git commit`。
+
+## 29. 弹窗口径闭环 + 副行流水告警 + 全仓纯买水位（2026-11-30）
+
+> 仅改 `stock-web/src/components/Positions.vue`，后端与数据库零改动。
+
+### 29.1 修改/新增持仓弹窗
+
+| 项 | 改动 |
+|---|---|
+| 标签 | 「做T实现盈亏」→「**卖出/做T盈亏**」（字段仍 `realizedProfit`） |
+| 数字框 | 成本价 / 持仓数量 / 卖出·做T盈亏 / 分红收益 四个 `el-input-number` 全部 `:controls="false"`（新增弹窗同步） |
+| 说明文案 | 改为「填同花顺的「实现盈亏 / 分红收益」（默认 0）。仅一项非 0 时自动按公式推导纯买价；两项均非 0 时需通过「买卖流水」核算（未录前按除息口径兜底）。」 |
+| 场景 4 联动 | 橙色紧凑条：`当前为场景 4（既卖出又分红），改动股数或成本后请同步补录买卖流水` + 右侧 `管理买卖流水 →`（点击关闭弹窗并打开该股抽屉）；保存时若场景 4 且股数变化，成功后追加 `ElMessage.warning('持仓数量已变更，请到「买卖流水」补录最新交易，否则纯买价仍按旧流水核算')` |
+| 移除除权试算 | 删除「🎁 按最新分红除权试算」按钮、`doDividendPreview/applyDividendCost`、`dividendLoading/Preview/Error` 及 `.dividend-*` 全部样式（避免与同花顺已除权成本二次扣减）；全文件残留引用 = 0 |
+
+### 29.2 副行「流水股数不一致」告警
+
+`buildActualSubRowCells` 中新增（仅 `source==='trades' && qtyMismatch`）：
+
+```js
+diff = tradeBalanceQty - row.quantity
+diff < 0 → 流水少记 |diff| 股 ；diff > 0 → 流水多记 diff 股
+title: 流水结余 N 股 ≠ 当前持仓 M 股，点击补录最新买卖记录
+```
+
+橙色徽章置于「流水核算」标签下一行（行业列 86 → 96px），点击打开 `CostTradesDrawer`。
+
+### 29.3 表底「全仓纯买真实水位」
+
+主表正下方新增 `.pure-watermark`（同宽 1468px、浅灰蓝、圆角贴底）：
+
+- `totalPureCost`：有副行取 `pureCost.pureCostAmount`，否则取主行 `totalCost`
+- `totalHoldingPnl = totalMarketValue - totalPureCost`，百分比同理
+- **pendingCount = 0**：`累计分红` + `历史卖出`，其中 `sumSellPnl = totalMainPnl - sumDividend - totalHoldingPnl`（反推消尾差）
+- **pendingCount > 0**：`已落袋合计 = totalMainPnl - totalHoldingPnl` + 橙色 `含 N 只待补流水（按除息兜底）`（tooltip：补录完成后自动精确拆分分红与卖出）
+
+### 29.4 验收（1720×1300 无头 Chrome）
+
+| 断言 | 结果 |
+|---|---|
+| 弹窗 | 4 个数字框步进按钮 **0/0/0/0**；标签「卖出/做T盈亏」；新说明文案；除权试算按钮 **已消失** |
+| 场景 4 提醒 | 显示紧凑橙条 + `管理买卖流水 →`；点击后弹窗关闭、抽屉打开（`买卖流水 · 达仁堂`） |
+| 保存提醒 | 拦截 PATCH 模拟股数 200→201：`修改成功` + **warning「持仓数量已变更…」**；真实库中数量仍 200（未写库） |
+| 汇总条（真实态） | `真实纯买总本 207546.83 / 当前总市值 184567.20 / 全仓现卖价差 -22979.63 (-11.07%) / 累计分红 2161.00 / 历史卖出 +1325.64`；2161.00 + 1325.64 - 22979.63 = **-19492.99** = 主表 footer 总盈亏 ✅ |
+| 汇总条（兜底态） | 用 CDP 拦截 `/api/portfolio` 注入 pending 只读副本（未写库）：显示 `已落袋合计 +2521.42` + `含 1 只待补流水（按除息兜底）`，解除拦截后自动恢复真实数据 |
+| 不一致徽章 | 临时插入 SELL 100（结余 100 vs 持仓 200）→ 行业列 `↳ 纯买价还原 / 流水核算 / 流水少记 100 股`，title 正确，点击打开抽屉；**随后按 id 精确删除该测试流水**，库中恢复 6 条真实流水（结余 200 = 持仓 200，mismatch=false） |
+| `npm run build` | 通过（1.49s） |
+
+> 注：达仁堂当前已有 6 条真实买卖流水（2024-08-15 ~ 2026-11-12，结余 200 股 = 持仓），故汇总条走「累计分红 / 历史卖出」分支；兜底分支通过只读拦截验证。
+
+## 30. 职责拆分：修改持仓 ⇄ 真实收益核算（隔离预览，2026-11-30）
+
+### 30.1 后端最小兼容调整（`app/services/pure_cost.py`）
+
+判定优先级改为**流水优先**：
+
+```python
+if trade_list:                        # 有 position_cost_trades 记录 → 最高优先级
+    avg, trade_balance = moving_average(trade_list)
+    source, pure_amount, show_sub_row = "trades", avg * qty, True
+elif scenario == 1: …                 # 无流水才回落到原四分类
+```
+
+- 只要流水 > 0，无论 `realized_profit` / `dividend_amount` 是否为 0，一律 `source='trades'`、`showSubRow=True`；
+- `sellPnl = totalPnl - dividendAmount - holdingPnl` 闭环三账（非兜底态）；
+- 流水清空（0 条）→ 自动回退四分类（实测 000423：加流水变 trades/8000，清空后回 formula/8907.20）。
+
+`PATCH /api/portfolio/{code}` 核查结论：`model_dump(exclude_unset=True)` + 逐字段 `if data.get(field) is not None`，
+**只传 `dividendAmount` 或 `realizedProfit` 时其它字段原样保留**；显式传 0 才清零，传 `'-'`/空视为未修改。
+
+### 30.2 前端隔离预览（原 `Positions.vue` / `CostTradesDrawer.vue` 零改动）
+
+| 文件 | 说明 |
+|---|---|
+| `PositionsAccountingPreview.vue` | 由 `Positions.vue` 复制改造 |
+| `RealProfitDrawer.vue` | 由 `CostTradesDrawer.vue` 复制升级 |
+| `App.vue` | 临时路由 `/positions-accounting-preview` + 左栏「持仓核算预览」，**5 处统一 `[ACCOUNTING-PREVIEW]` 标记** |
+
+**预览页改造**
+
+- 操作列三按钮 `修改 / 核算 / 删除`（`min-width` 78→112，实测同一 y 值单行不折，单元格 135px）；
+  「核算」`title="真实收益核算（分红 / 买卖流水）"`，与副行来源/告警徽章共用 `openCostDrawer(row)`；
+- 弹窗瘦身：只保留 股票代码/名称、板块、成本价、持仓数量、平均pe、eps、eps(3年)；
+  删除「卖出/做T盈亏」「分红收益」两项 + 四分类说明 + 场景 4 橙条 + `editScenario4`/`openCostTradesFromDialog`；
+  PATCH 请求体不再携带这两个字段（避免弹窗隐藏后被 0 覆盖）；
+- 保存提醒：`row.pureCost.source === 'trades'` 且持仓数量变化 → `ElMessage.warning('持仓数量已变更，请点「核算」补录最新买卖流水…')`。
+
+**RealProfitDrawer 升级**
+
+- 标题 `真实收益核算 · {name}`；
+- 顶部卡片保留 纯买均价/流水结余/当前持仓，下方新增三账条 `累计分红 / 历史卖出 / 现卖价差(±%)`，兜底态加橙标；
+- 中间「同花顺汇总口径」两个无步进数字框：
+  * 累计分红收益：常驻可编辑，`blur`/`Enter` 且值变化才 `PATCH`，成功后 2 秒淡出绿色「已保存」，并 `reload()` + `emit('updated')` 刷新抽屉与主表；
+  * 卖出/做T盈亏：`trades.length === 0` 可编辑（灰字提示「无流水时填同花顺实现盈亏，按公式推导纯买价」）；
+    有流水时 `disabled` 且直接显示 `pureCost.sellPnl`（灰字「已由下方 N 条买卖流水自动核算，无需手填」）；
+- 流水增删改、清空、交割单批量导入逻辑原样保留。
+
+### 30.3 验收（1720×1300 无头 Chrome）
+
+| 断言 | 结果 |
+|---|---|
+| `Positions.vue` MD5 | `74643906d72478f121969a05a99b06b7`（全程未变） |
+| `CostTradesDrawer.vue` MD5 | `21881265941a9402df8006a0d2c4619d`（全程未变） |
+| `/positions-accounting-preview` | 标题「持仓核算预览」，菜单末尾出现，URL 同步 |
+| 操作列 | `修改/核算/删除` 三个按钮同一行（y 均为 735），单元格 135px 无挤压 |
+| 修改弹窗 | 仅 8 个字段，无分红/做T/说明/橙条；数字框无步进按钮 |
+| 达仁堂核算抽屉 | 标题 `真实收益核算 · 达仁堂`；三账 `累计分红 1821.00 / 历史卖出 +1670.73 / 现卖价差 +1042.27 (+16.05%)`；分红框可编辑 1821.00，卖出框 **disabled** 显示 1670.73；提示「已由下方 6 条买卖流水自动核算，无需手填」 |
+| 中国中免抽屉 | 无流水：两框均可编辑（340.00 / 0.00），提示「无流水时填同花顺实现盈亏，按公式推导纯买价」 |
+| 自动保存 | CDP 拦截 PATCH 模拟改分红 340→500：PATCH **1 次**、200ms 出现 `已保存`、1s 仍显示、2s 后消失；真实库未被修改（仍 340.00） |
+| 数据完整性 | `position_cost_trades` 6 行（全部 600329 真实流水），`positions` 25 行；无测试脏数据 |
+| `npm run build` | 通过（1.42s） |
+
+> 回滚：删 `PositionsAccountingPreview.vue` / `RealProfitDrawer.vue` + `App.vue` 5 处 `[ACCOUNTING-PREVIEW]` 段；
+> 后端 `pure_cost.py` 的「流水优先」为向后兼容增强（无流水时行为与之前完全一致）。
+
+## 31. 职责拆分正式转正 + 抽屉状态文案修正（2026-11-30）
+
+> 本轮完整链路：**修改持仓 ⇄ 真实收益核算** 职责拆分 → 后端流水优先 → 抽屉自动保存 → 文案修正 → 正式覆盖。
+
+### 31.1 后端「流水优先」（承接 §30，本轮未再改动）
+
+`app/services/pure_cost.py`：`if trade_list:` 置于四分类之前 —— 只要有流水就 `source='trades'`、`showSubRow=True`，
+`pureCostPrice/Amount` 走移动平均，`sellPnl = totalPnl - dividend - holdingPnl` 闭环；流水清空自动回落四分类。
+`PATCH /api/portfolio/{code}` 支持只传 `dividendAmount` / `realizedProfit` 的局部更新（`exclude_unset` + 逐字段判空）。
+
+### 31.2 抽屉顶部状态文案修正（`RealProfitDrawer.vue`）
+
+原先「无流水 ⇒ 除息兜底」一刀切，导致酒ETF（场景 3）/ 中国中免（场景 2）文案失真。改为四态：
+
+| 条件 | 均价标签 | 状态文案 | 样式 |
+|---|---|---|---|
+| `source === 'trades'` 且股数一致 | 纯买均价 | 流水与持仓股数一致，按移动平均核算 | 绿 `.ct-ok` |
+| `source === 'trades'` 且 `qtyMismatch` | 纯买均价 | 流水结余与当前持仓不一致（差 N 股），请核对是否漏录 | 橙 `.ct-warn` |
+| `source === 'pending'` | **除息兜底均价** | 尚未录入流水，当前为「除息口径」兜底 | 灰 |
+| `source === 'formula'` 且 `scenario !== 1` | 纯买均价 | 当前按同花顺汇总公式精准推导，无需录入流水 | 灰 |
+| `scenario === 1`（纯持仓） | 纯买均价 | 当前为纯持仓，暂无分红或卖出记录 | 灰 |
+
+实现：`priceLabel` + `statusInfo`（computed），模板按 `statusInfo.kind` 渲染 `ct-ok / ct-warn / ct-muted`。
+
+### 31.3 正式转正与清理
+
+| 操作 | 结果 |
+|---|---|
+| `PositionsAccountingPreview.vue` 覆盖 `Positions.vue` | 全量替换（md5 `09243838bb0919d879b86e817ea784a7`），无「预览专用」残留注释 |
+| 删除临时文件 | `PositionsAccountingPreview.vue`、`CostTradesDrawer.vue`（已被 `RealProfitDrawer.vue` 取代） |
+| `App.vue` 清理 | 5 处 `[ACCOUNTING-PREVIEW]` + `Money` 图标 + 组件 import + pathname 判断 + history 同步全部移除 |
+| `git diff stock-web/src/App.vue` | **0 行** |
+| 残留扫描 | `PositionsAccountingPreview｜positions-accounting-preview｜ACCOUNTING-PREVIEW｜CostTradesDrawer` → **0 命中** |
+
+### 31.4 冒烟验收（1720×1300 无头 Chrome，正式页 `/`）
+
+| 断言 | 结果 |
+|---|---|
+| 左栏 | 观察列表 / 分析报告 / 已清仓（无「持仓核算预览」） |
+| 操作列 | `修改 / 核算 / 删除` 同一行（y 全部 352，单行不折） |
+| 修改弹窗 | 仅 8 个字段（代码/名称/板块/成本价/持仓数量/平均pe/eps/eps3年），无分红/做T/说明/橙条 |
+| 达仁堂（6 条流水） | `真实收益核算 · 达仁堂`；纯买均价 32.479；**流水与持仓股数一致，按移动平均核算**；分红 1821.00 可编辑，卖出 **1670.73 只读** |
+| 酒ETF（场景 3） | 纯买均价；**当前按同花顺汇总公式精准推导，无需录入流水**；两框均可编辑（0.00 / -162.82） |
+| 中国中免（场景 2） | 同上公式推导文案；分红 340.00、卖出 0.00 均可编辑 |
+| 东阿阿胶（场景 1） | 纯买均价；**当前为纯持仓，暂无分红或卖出记录** |
+| pending 兜底态（前端状态注入，未写库） | **除息兜底均价** + 「尚未录入流水，当前为『除息口径』兜底」+ 三账条橙标 |
+| 数据完整性 | `positions` 25 行；`position_cost_trades` 6 行且全部为 600329 真实流水；无脏数据 |
+| 控制台 | 0 报错 |
+| `npm run build` | 通过（1.33s） |
+
+**最终文件集**：`Positions.vue`（改）、`RealProfitDrawer.vue`（新增）、后端 4 改 3 新增、`PROGRESS.md`、`.workbuddy/memory`；`App.vue` 已回到原状。
+
+## 32. 修复：改持仓后副行消失（PATCH 未回传 pureCost）（2026-12-01）
+
+### 32.1 根因定位（三处逐一排查）
+
+| 排查项 | 结论 |
+|---|---|
+| 库字段是否被误清零 | **否**。510300 当前 `realized_profit = -328.54`、`dividend_amount = 0`、`shares=3000`、`cost_price=4.5960`，数据完好 |
+| 前端 payload 是否带已落袋字段 | **否**。`confirmEdit` 只提交 `sector / costPrice / quantity / avgPe / eps / eps3y`，不含 `realizedProfit`、`dividendAmount` |
+| PATCH 是否返回 pureCost | **是这里的问题**。`patch_position` 只 `return _position_to_out(position, total)`，**未组装 `pure_cost`** |
+
+**失效链路**：前端 `tableData[idx] = saved` 用响应体整行替换 → `saved.pureCost === undefined`
+→ `hasActualAdjustment(row)` 为 false → `syncActualSubRows` 主动 `current.remove()` 删掉副行；
+表底水位条也随之少算该行（回落成主行 `totalCost`）。
+
+### 32.2 修复
+
+**后端** `app/api/v1/endpoints/portfolio.py::patch_position`
+
+```python
+out = _position_to_out(position, total)
+trades = await _cost_trades_of(db, pure)      # 该股流水（按 trade_date, id 升序）
+out.pure_cost = build_pure_cost(position, trades)   # 与 GET /api/portfolio 完全同构
+return out
+```
+
+`exclude_unset` 逐字段判空逻辑未改动：只传 `avgPe` 时 `realized_profit/dividend_amount` 原样保留（实测 -162.82 / 0 不变）。
+
+**前端** `Positions.vue::confirmEdit`
+
+```js
+tableData.value[idx] = saved;
+if (!saved?.pureCost) await loadTableDataFromFile();   // 兜底：老接口/异常场景重拉列表
+refreshDerivedFields(false);
+scheduleActualSubRows();                               // 立即重建副行（表底水位为 computed，随 tableData 自动刷新）
+```
+
+### 32.3 回归验收（无头 Chrome，真实「修改 → 保存」不刷新页面）
+
+| 时点 | 副行 | 纯买 / 纯本 / 价差 | 表底水位 |
+|---|---|---|---|
+| 修改前 | 4 条副行 | `纯买 4.487 / 纯本 13459.46 / -973.46` | `真实纯买总本 201804.16 / 价差 -23343.96` |
+| 成本价 4.596 → 4.600 保存后 | **仍 4 条**（未消失） | `纯买 4.490 / 纯本 13471.46 / -985.46`（按新成本重算） | `201816.16 / -23355.96`（+12.00 = 0.004×3000） |
+| 还原 4.600 → 4.596 保存后 | 仍 4 条 | 回到 `4.487 / 13459.46 / -973.46` | 回到 `201804.16 / -23343.96` |
+
+- 两次保存期间 **未刷新页面**，副行全程连续显示；
+- 库内 `realized_profit` 全程 `-328.54`、`dividend_amount` 全程 `0`（毫发无损）；
+- 测试后 `shares=3000 / cost_price=4.5960` 已还原，验证时被刷新的 `updated_at` 也已按原值
+  （`2026-12-01 02:40:09.731688 +08`）回写；
+- 控制台 0 报错；`npm run build` 通过（1.51s）。
+
+> 注：同轮验证 `PATCH` 时临时改过 512690 的 `avgPe`（`"-"` → `-1` → `"-"`），已还原为 `extra.avg_pe = null`，
+> 其 `updated_at` 也回写到原值 `2026-11-19 15:25:42.086400 +08`。
+
+## 33. 空仓（持仓 0）固定沉底保留（2026-12-01）
+
+### 33.1 后端兜底（`app/services/pure_cost.py`）
+
+```python
+if qty <= 0:
+    pure_amount = 0.0
+    show_sub_row = False   # 空仓不生成纯买价副行，也避免除零
+```
+
+### 33.2 前端两级排序（`Positions.vue`）
+
+- 新增 `sortState` + `displayData`（computed）：`quantity > 0` 为组 0、`<= 0` 为组 1，
+  **组 1 永远排在最后**；组内按当前列 `ascending / descending` 排序，无排序时保持原顺序。
+- `sortValueOf()` 统一取值：`updatedAt` 转时间戳、`code/name/sector` 走 `localeCompare('zh-CN')`、其余按数值（自动剥离 `%`）。
+- 表格 `:data="displayData"` + `@sort-change="handleSortChange"`；9 个可排序列全部改为 `sortable="custom"`
+  （成本价/持仓量/现价/成本金额/市值/盈亏额/盈亏%/仓位%/修改时间），移除旧 `:sort-method`。
+- `tableData` 仍是唯一数据源（保存/统计口径不变），`displayData` 仅用于渲染；`scheduleActualSubRows()` 在保存/新增/排序后均会触发，
+  副行按「代码回查」机制贴合父行。
+
+### 33.3 空仓视觉与展示规则
+
+| 项 | 实现 |
+|---|---|
+| 行样式 | `tableRowClassName` 对 `quantity <= 0` 加 `.is-empty-position`（浅灰底 + `.cell{opacity:.65}`，hover 提亮到 1）；空仓行不再叠加 `risk-row` 黄底 |
+| 分区线 | `firstEmptyIndex` 定位第一条空仓行，仅它加 `.is-first-empty-position`（`border-top: 2px dashed #dcdfe6`） |
+| 名称 | 名称右侧追加 `.empty-position-tag`「空仓」小标签（10px 灰底圆角，不挤压列宽） |
+| 数值列 | `isEmptyRow()` 统一短路：成本价/成本金额/市值/盈亏额/盈亏%/仓位% → `--`（无红绿）；持仓量 0、现价、5日主力、修改时间、操作正常展示 |
+
+### 33.4 副行与汇总防污染
+
+- `hasActualAdjustment = quantity > 0 && pureCost.showSubRow` → 空仓绝不渲染副行；
+- `getSummaries` 先 `filter(quantity > 0)` 再合计（成本/市值/盈亏/盈亏%）；
+- 表底 `pureCostSummary` 对 `quantity <= 0` 直接 `return`（不计入 `totalPureCost / totalMarketValue / pendingCount / 已落袋`）。
+
+### 33.5 清仓账目重置（`confirmEdit`）
+
+`原持仓 > 0 && 新持仓 === 0` 且（分红≠0 或 卖出≠0 或 `pureCost.source === 'trades'`）时弹
+`ElMessageBox.confirm`（标题「清仓账目重置」，按钮「同步清空」/「仅改股数为 0」）：
+
+- **同步清空**：PATCH 额外带 `dividendAmount: 0, realizedProfit: 0`，成功后逐条 `DELETE` 该股 `cost-trades`，再重拉列表；
+- **仅改股数为 0**：payload 仅含原字段，流水与已落袋原样保留；
+- 两者皆 0 且无流水 → 静默保存；清仓场景不再重复弹「请补录流水」warning。
+
+### 33.6 验收（1720×1300 无头 Chrome）
+
+| 断言 | 结果 |
+|---|---|
+| 空仓行 | `000538`、`000651` 位于末尾；`.is-empty-position` 灰显；仅首条带虚线（`2px dashed rgb(220,223,230)`）；「空仓」标签；成本/成本额/市值/盈亏/盈亏%/仓位 全部 `--`；持仓量 0、现价 40.00/54.00、5日主力正常 |
+| 排序 | 点击 盈亏% / 仓位% / 修改时间 各升+降共 6 次：空仓组始终在末尾（修改时间升序时组内互换 000651→000538，仍在底）；4 条副行始终贴附 600329/512690/510300/601888 |
+| 汇总 | 主表汇总 `193783.29 / 172434.20 / -21349.09 / -11.02%`；水位条 `197123.66 / 172434.20 / -24689.46`，且 `2161.00 + 1179.37 - 24689.46 = -21349.09` 与主表总盈亏一致 |
+| 污染隔离 | CDP 仅改前端状态：给空仓行注入 `totalCost 1000 / marketValue 500 / profitAmount -500 / dividend 300` → 汇总与水位 **数值不变**；刷新后自动还原 |
+| 清仓分支 A（同步清空） | 弹窗标题/文案/按钮正确；PATCH body `{…,"quantity":0,"dividendAmount":0,"realizedProfit":0}`；DELETE **6 次**（清空流水）；提示「已同步清空…」 |
+| 清仓分支 B（仅改股数为 0） | PATCH body **不含** `dividendAmount/realizedProfit`；DELETE **0 次**；仅「修改成功」 |
+| 数据完整性 | `positions` 25 行；`position_cost_trades` 6 行（600329）；控制台 0 报错 |
+| `npm run build` | 通过（1.67s） |
+
+### 33.7 ⚠️ 事故与还原记录（务必知悉）
+
+首次执行清仓分支验证时，脚本**漏调 `Fetch.enable`**，导致「同步清空」分支的真实请求打到了数据库：
+
+- 影响：`600329` 被写成 `shares=0`、`realized_profit=0`、`dividend_amount=0`，且 6 条 `position_cost_trades` 被删除（`positions` 行数仍 25，未丢行）。
+- 还原：按事故前精确值回写 `shares=200 / market_value=7540.00 / profit_amount=4536.00 / profit_ratio=151.0000 /
+  realized_profit=2526.51 / dividend_amount=1821.00 / updated_at=2026-11-19 01:39:42.360715+08`，
+  并以原 id（13–18）重建 6 条流水、重置序列，最后用 `recalc_position_ratios()` 重算全表仓位占比。
+- 复核：`pureCost` 恢复为 `source=trades / 结余 200 / 均价 32.4786 / 卖出 1670.73`，三账 `1821+1670.73+1042.27=4536.00` 与总盈亏一致；
+  页面副行恢复 4 条并正确贴附。
+- 后续所有 CDP 验证均在**确认拦截生效**后执行，未再写库。
+
+## 34. 副行排版收紧 + 流水倒序展示（2026-12-02）
+
+> 纯前端两处调整，后端 / 数据库零改动；本轮全部为只读验证。
+
+### 34.1 盈亏额列收窄 + 副行合并借宽（`Positions.vue`）
+
+| 项 | 改动 |
+|---|---|
+| 列宽 | 「盈亏额」由 `min-width="160"` → **`width="120"`**；`min-width` 会被 el-table 按比例撑开（实测 147px），固定 `width` 才锁在 120px，多余宽度让给 flex 列 |
+| 副行合并 | 「市值」空单元格与「盈亏额」合并为 **`colspan="2"`** 单格：上行「分红/卖出」向左借用市值列空间不折行，下行「现卖价差」右对齐落在主行总盈亏正下方 |
+| 列数校验 | 副行 td 数 **14**，`Σcolspan = 15` = 主表列数 15，右侧盈亏%/仓位%/5日主力/修改时间/操作 的 `td.left` 与表头 `th.left` **逐一相等**（598/840/…/1564） |
+| 内边距 | 副行 `td` padding `1px 0` → **`7px 12px`**（与 Element Plus `.cell` 的 12px 对齐），`line-height` 1.25 → **1.4** |
+| 两行行距 | 新增 `.subrow-line + .subrow-line { margin-top: 3px }` |
+| 对齐 | `.actual-sub-row td.c-right` 补 `white-space: nowrap`；数值格（成本价/成本金额/市值+盈亏额/盈亏%）统一右对齐 |
+
+### 34.2 流水倒序展示（`RealProfitDrawer.vue`）
+
+```js
+const sortedTrades = computed(() => [...trades.value].sort((a, b) => {
+  const da = String(a?.tradeDate ?? ''), db = String(b?.tradeDate ?? '');
+  return da !== db ? (da < db ? 1 : -1) : (Number(b?.id) || 0) - (Number(a?.id) || 0);
+}));
+// <el-table :data="sortedTrades">
+```
+
+- 仅影响展示数组，`reload()` 拿到的 `trades` 与后端 `pure_cost.py` 的正序移动平均完全解耦；
+- 「编辑」「删除」均以 `row` 对象 / `row.id` 定位（`editRow(row)` 写 `editingId = row.id`、`removeRow(row)` 用 `row.id` 拼 DELETE），不依赖展示下标。
+
+### 34.3 验收（1720×1300 无头 Chrome，只读）
+
+| 断言 | 结果 |
+|---|---|
+| 盈亏额列宽 | **120px**（表 1468px，`scrollWidth == clientWidth`，无横向溢出） |
+| 相邻列 | 市值 102px、成本金额 122px，视觉协调 |
+| 副行结构 | td 14 / colspan 合计 15；合并格 `text-align:right`、`padding:7px 12px`；右边界 1184 = 盈亏额表头右边界 |
+| 右侧列对齐 | 成本价/成本金额/盈亏%/仓位%/5日主力/修改时间/操作 的 td 与 th 左边界完全一致 |
+| 行高 / 行距 | 主行+副行 55px 内两行文字，`line-height 16.8px` + 3px 间距，不贴边 |
+| 抽屉流水 | `2026-11-12 → 2026-06-08 → 2026-05-28 → 2025-04-07 → 2024-09-03 → 2024-08-15`（日期倒序，同日 id 倒序） |
+| 抽屉三账 | `累计分红 1821.00 / 历史卖出 +1670.73 / 现卖价差 +1044.27 (+16.08%)` 与调整前一致 |
+| 编辑回填 | 点首行「编辑」正确回填 `2026-11-12 / 100 股 / 2.36 手续费`（按 row 绑定，非下标） |
+| 数据完整性 | `positions` 25 行、`position_cost_trades` 6 行（600329），`realized 2526.51 / dividend 1821.00` 未变 |
+| `npm run build` | 通过（1.54s） |
+
+> 本轮未执行任何写库操作（含 CDP 拦截测试也未开启写分支）。
